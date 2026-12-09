@@ -1,6 +1,7 @@
 package fr.photobooth.diagnostic
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -23,6 +24,8 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import fr.photobooth.diagnostic.camera.CanonEngine
+import fr.photobooth.diagnostic.storage.PhotoStore
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -31,6 +34,8 @@ import java.util.Locale
 /** Development console, not the final guest-facing UI. */
 class MainActivity : Activity() {
     private lateinit var engine: CanonEngine
+    private lateinit var store: PhotoStore
+    private var exportFile: File? = null
     private lateinit var status: TextView
     private lateinit var metrics: TextView
     private lateinit var preview: ImageView
@@ -63,6 +68,8 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        store = PhotoStore(this)
+        exportFile = savedInstanceState?.getString("exportFile")?.let { File(it) }
         buildUi()
         engine = CanonEngine(this,object : CanonEngine.Ui {
             override fun state(text: String, canCapture: Boolean, canToggle: Boolean, liveWanted: Boolean) = onUi {
@@ -76,7 +83,7 @@ class MainActivity : Activity() {
                 }
             }
             override fun stats(text: String) = onUi { metrics.text = text }
-            override fun photo(bitmap: Bitmap, label: String) = onUi { photo.setImageBitmap(bitmap); photoLabel.text = label }
+            override fun photo(bitmap: Bitmap?, label: String) = onUi { photo.setImageBitmap(bitmap); photoLabel.text = label }
         })
         registerPrivate(permissionReceiver, IntentFilter(engine.permissionAction))
         registerPrivate(usbReceiver, IntentFilter().apply {
@@ -84,7 +91,7 @@ class MainActivity : Activity() {
         })
         capture.setOnClickListener { engine.capture() }
         live.setOnClickListener { engine.toggleLive() }
-        append("Photobooth 0.2.1 · ES PTP Camera 1.0.3 · diagnostic")
+        append("Photobooth 0.3.3 · ES PTP Camera 1.0.3 · diagnostic")
         engine.start()
     }
     private fun onUi(block: () -> Unit) { runOnUiThread { if(alive) block() } }
@@ -115,7 +122,7 @@ class MainActivity : Activity() {
             }
             insets
         }
-        root.addView(text("PHOTOBOOTH V0.2.1 — Canon USB / PTP",20f))
+        root.addView(text("PHOTOBOOTH V0.3.3 — Canon USB / PTP",20f))
         status = text("Recherche du Canon…",16f,Color.rgb(145,220,180)); root.addView(status)
         metrics = text("Statistiques en attente",12f,Color.LTGRAY); root.addView(metrics)
         val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
@@ -123,7 +130,9 @@ class MainActivity : Activity() {
         capture=button("Prendre une photo").apply { isEnabled=false }
         live=button("Arrêter Live View").apply { isEnabled=false }
         val reconnect=button("Reconnecter")
-        for(b in listOf(capture,live,reconnect)) controls.addView(b,LinearLayout.LayoutParams(0,dp(54),1f))
+        val quit=button("Quitter proprement")
+        quit.setOnClickListener { engine.quitGracefully { onUi { finish() } } }
+        for(b in listOf(capture,live,reconnect,quit)) controls.addView(b,LinearLayout.LayoutParams(0,dp(54),1f))
         reconnect.setOnClickListener { engine.reconnect() }; root.addView(controls)
         val images=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
         fun image() = ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
@@ -131,30 +140,90 @@ class MainActivity : Activity() {
         lv.addView(text("Live View",14f)); preview=image(); preview.contentDescription="Aperçu en direct"
         lv.addView(preview,LinearLayout.LayoutParams(-1,0,1f))
         val result=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
-        result.addView(text("Dernière photo (aperçu de diagnostic)",14f)); photo=image(); photo.contentDescription="Dernière photo reçue"
+        result.addView(text("Dernier JPEG sauvegardé (aperçu)",14f)); photo=image(); photo.contentDescription="Dernière photo reçue"
         result.addView(photo,LinearLayout.LayoutParams(-1,0,1f))
-        photoLabel=text("Aucune photo reçue",12f); photoLabel.maxLines=2; result.addView(photoLabel)
+        photoLabel=text("Aucune photo reçue",12f); photoLabel.maxLines=4; result.addView(photoLabel)
         images.addView(lv,LinearLayout.LayoutParams(0,-1,2f)); images.addView(result,LinearLayout.LayoutParams(0,-1,1f).apply { leftMargin=dp(6) })
         root.addView(images,LinearLayout.LayoutParams(-1,0,1f))
         val logHeader=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
         logHeader.addView(text("Journal technique",14f),LinearLayout.LayoutParams(0,-2,1f))
         val copy=button("Copier le rapport")
-        logHeader.addView(copy); root.addView(logHeader)
+        val gallery=button("Galerie locale")
+        gallery.setOnClickListener { showGallery() }
+        logHeader.addView(gallery); logHeader.addView(copy); root.addView(logHeader)
         history=text("",11f,Color.LTGRAY).apply { typeface=android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true) }
         historyScroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(9,15,28)); addView(history) }
         root.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.2.1 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.3.3 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
         setContentView(root); root.requestApplyInsets()
+    }
+    private fun displayName(file: File): String = file.name.split('_', limit=3).getOrElse(2) { file.name }
+    private fun showGallery() {
+        PhotoStore.io.execute {
+            val files = store.files()
+            onUi {
+                if (files.isEmpty()) {
+                    AlertDialog.Builder(this).setTitle("Galerie locale").setMessage("Aucun JPEG sauvegardé.")
+                        .setPositiveButton("Fermer",null).show()
+                } else {
+                    val names = files.map { "${displayName(it)} — ${it.length()} octets — ${clock.format(Date(it.lastModified()))}" }.toTypedArray()
+                    AlertDialog.Builder(this).setTitle("Galerie locale : ${files.size} JPEG")
+                        .setItems(names) { _, i -> showStoredPhoto(files[i]) }.setNegativeButton("Fermer",null).show()
+                }
+            }
+        }
+    }
+    private fun showStoredPhoto(file: File) {
+        PhotoStore.io.execute {
+            val bitmap = try { store.preview(file) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+            onUi {
+                val view = ImageView(this).apply {
+                    setImageBitmap(bitmap); adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
+                    setBackgroundColor(Color.BLACK); maxHeight = dp(320)
+                }
+                AlertDialog.Builder(this).setTitle(displayName(file)).setView(view)
+                    .setMessage(if (bitmap == null) "Aperçu indisponible — original conservé." else "${file.length()} octets · JPEG original")
+                    .setPositiveButton("Exporter le JPEG") { _, _ ->
+                        exportFile = file
+                        try {
+                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE); type = "image/jpeg"; putExtra(Intent.EXTRA_TITLE, file.name)
+                            }, 301)
+                        } catch (e: Exception) { exportFile = null; append("Export impossible : ${e.message}") }
+                    }.setNeutralButton("Galerie") { _, _ -> showGallery() }.setNegativeButton("Fermer",null).show()
+            }
+        }
+    }
+    @Deprecated("Uses Android's document picker")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode,resultCode,data)
+        if (requestCode != 301) return
+        val file = exportFile; exportFile = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || file == null || uri == null) return
+        PhotoStore.io.execute {
+            val result = runCatching {
+                val output = contentResolver.openOutputStream(uri,"w") ?: error("Destination inaccessible")
+                output.use { out -> file.inputStream().use { input -> input.copyTo(out) } }
+            }
+            onUi {
+                val msg = if (result.isSuccess) "JPEG exporté sans recompression" else "Échec export : ${result.exceptionOrNull()?.message}"
+                append(msg); Toast.makeText(this,msg,Toast.LENGTH_LONG).show()
+            }
+        }
     }
     private fun append(message: String) {
         lines.addLast("${clock.format(Date())} $message")
         while(lines.size>250) lines.removeFirst()
         history.text=lines.joinToString("\n")
         historyScroll.post { if(alive) historyScroll.fullScroll(ScrollView.FOCUS_DOWN) }
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState); exportFile?.let { outState.putString("exportFile", it.path) }
     }
     override fun onDestroy() {
         alive=false
