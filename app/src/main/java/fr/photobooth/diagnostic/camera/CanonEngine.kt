@@ -18,6 +18,7 @@ import com.extremesolution.esptpcamera.EosCamera
 import com.extremesolution.esptpcamera.PtpUsbConnection
 import com.extremesolution.esptpcamera.model.LiveViewData
 import com.extremesolution.esptpcamera.model.ObjectInfo
+import java.io.File
 import java.util.ArrayDeque
 import java.util.Locale
 import fr.photobooth.diagnostic.storage.PhotoStore
@@ -32,6 +33,7 @@ class CanonEngine(context: Context, private val ui: Ui) {
         fun frame(bitmap: Bitmap?, done: () -> Unit)
         fun stats(text: String)
         fun photo(bitmap: Bitmap?, label: String)
+        fun interrupted(reason: String) = Unit
     }
     private val app = context.applicationContext
     private val photoStore = PhotoStore(app)
@@ -65,6 +67,7 @@ class CanonEngine(context: Context, private val ui: Ui) {
     private var framePending = false
     private var uiPending = false
     private var captureQueued = false
+    private var sessionCapture: ((Result<File>) -> Unit)? = null
     private var captureAt = 0L
     private var retrievalAt = 0L
     private var currentHandle: Int? = null
@@ -161,13 +164,27 @@ class CanonEngine(context: Context, private val ui: Ui) {
             try { camera?.setLiveView(false) } catch (e: Exception) { recover("Arrêt Live View : ${e.message}") }
         }
     } }
-    fun capture() { h.post {
-        if ((phase != Phase.READY && phase != Phase.LIVE) || captureQueued || objects.isNotEmpty() || now() < captureNotBefore || (phase == Phase.LIVE && !liveConfirmed)) return@post
+    fun capture() { h.post { requestCapture(null) } }
+    fun captureForSession(complete: (Result<File>) -> Unit) {
+        if (!h.post { requestCapture(complete) }) complete(Result.failure(IllegalStateException("Moteur arrêté")))
+    }
+    private fun requestCapture(complete: ((Result<File>) -> Unit)?) {
+        if (closed || exitCallback != null || (phase != Phase.READY && phase != Phase.LIVE) || captureQueued || objects.isNotEmpty() || now() < captureNotBefore || (phase == Phase.LIVE && !liveConfirmed) || sessionCapture != null || (complete != null && phase != Phase.LIVE)) {
+            complete?.invoke(Result.failure(IllegalStateException("Canon pas prêt")))
+            return
+        }
+        sessionCapture = complete
         captureQueued = true; captureAt = now()
         transition(Phase.CAPTURE, "Déclenchement demandé")
         // Finish the one outstanding frame before enqueueing the shutter command.
         if (!framePending) sendCapture()
-    } }
+    }
+    private fun completeSessionCapture(result: Result<File>) {
+        val callback = sessionCapture
+        sessionCapture = null
+        callback?.invoke(result)
+    }
+    private fun failSessionCapture(reason: String) = completeSessionCapture(Result.failure(IllegalStateException(reason)))
     private fun sendCapture() {
         if (!captureQueued || phase != Phase.CAPTURE) return
         captureQueued = false
@@ -331,6 +348,7 @@ class CanonEngine(context: Context, private val ui: Ui) {
         ui.frame(null) {}
     }
     private fun resetSession(alreadyClosed: Boolean = false) {
+        failSessionCapture("Session PTP interrompue — vérifier la carte SD")
         generation++
         val old = camera; camera = null
         // Library has no public join. Hard shutdown closes USB; old callbacks are generation-filtered.
@@ -346,10 +364,12 @@ class CanonEngine(context: Context, private val ui: Ui) {
         clearPreview()
     }
     private fun lost() {
+        ui.interrupted("Canon déconnecté")
         resetSession(); resetBeforeOpen = false; recoveryStage = 0; failures = 0; denied = null; pendingPermission = null; retryAt = now()+500
         transition(Phase.WAIT,"Canon déconnecté — attente du retour USB")
     }
     private fun beginClose(message: String, delay: Long, block: Boolean) {
+        failSessionCapture("Session fermée avant confirmation photo")
         afterCloseDelay = delay; afterCloseBlocked = block
         captureQueued = false; objects.clear(); currentHandle = null
         clearPreview()
@@ -367,6 +387,7 @@ class CanonEngine(context: Context, private val ui: Ui) {
     private fun recover(reason: String, transportBroken: Boolean = false) {
         if (closed) return
         errors++
+        ui.interrupted(reason)
         ui.log("ERREUR [${phase.name}] : $reason")
         if (phase == Phase.CLOSING) { completeClose(false); return }
         if (phase == Phase.OPENING && usbConnection != null && present(device)) {
@@ -448,7 +469,7 @@ class CanonEngine(context: Context, private val ui: Ui) {
         val c = camera ?: return
         if (currentHandle != null || objects.isEmpty()) return
         val handle = objects.removeFirst(); currentHandle = handle; retrievalAt = now()
-        if (captureQueued) { captureQueued = false; captureAt = 0; ui.log("Capture locale annulée : objet externe reçu avant envoi") }
+        if (captureQueued) { captureQueued = false; captureAt = 0; failSessionCapture("Objet externe reçu avant déclenchement"); ui.log("Capture locale annulée : objet externe reçu avant envoi") }
         val token = generation
         transition(Phase.RETRIEVE,"Lecture de la photo $handle")
         try {
@@ -501,10 +522,12 @@ class CanonEngine(context: Context, private val ui: Ui) {
             ui.log(label); ui.log("Original : ${saved.file.name} · SHA-256 ${saved.sha}")
             ui.photo(saved.preview,label)
             if (saved.preview == null) ui.log("Original sauvegardé, aperçu non disponible")
+            completeSessionCapture(Result.success(saved.file))
         } else {
             errors++
             ui.log("ÉCHEC JPEG : $name — ${error ?: "inconnu"}. Vérifier la carte SD.")
             ui.photo(null,"JPEG NON SAUVEGARDÉ : $name — ${error ?: "inconnu"}")
+            failSessionCapture(error ?: "JPEG non sauvegardé")
         }
         captureAt = 0; captureQueued = false
         captureNotBefore = now()+captureCooldownMs

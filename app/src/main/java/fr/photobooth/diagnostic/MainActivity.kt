@@ -14,10 +14,15 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.Gravity
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -25,6 +30,8 @@ import android.widget.TextView
 import android.widget.Toast
 import fr.photobooth.diagnostic.camera.CanonEngine
 import fr.photobooth.diagnostic.storage.PhotoStore
+import fr.photobooth.diagnostic.session.SessionSequence
+import fr.photobooth.diagnostic.session.SessionStore
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
@@ -45,6 +52,26 @@ class MainActivity : Activity() {
     private lateinit var historyScroll: ScrollView
     private lateinit var capture: Button
     private lateinit var live: Button
+    private lateinit var reconnect: Button
+    private lateinit var quit: Button
+    private lateinit var gallery: Button
+    private lateinit var sessionStart: Button
+    private lateinit var sessionStop: Button
+    private lateinit var sessionResult: Button
+    private lateinit var sessionStatus: TextView
+    private lateinit var countdownOverlay: TextView
+    private lateinit var sequence: SessionSequence
+    private var engineCanCapture = false
+    private var engineCanToggle = false
+    private var engineLiveWanted = false
+    private val sessionHandler = Handler(Looper.getMainLooper())
+    private val sessionTicker = object : Runnable {
+        override fun run() {
+            if (!alive) return
+            sequence.tick()
+            sessionHandler.postDelayed(this, 100)
+        }
+    }
     private var alive = true
     private val lines = ArrayDeque<String>()
     private val clock = SimpleDateFormat("HH:mm:ss.SSS", Locale.FRANCE)
@@ -71,12 +98,34 @@ class MainActivity : Activity() {
         store = PhotoStore(this)
         exportFile = savedInstanceState?.getString("exportFile")?.let { File(it) }
         buildUi()
+        val sessions = SessionStore(this)
+        sequence = SessionSequence(
+            now = { SystemClock.elapsedRealtime() },
+            capture = { done -> engine.captureForSession { result -> onUi { done(result) } } },
+            persist = { id, files, done ->
+                PhotoStore.io.execute {
+                    val result = runCatching { sessions.save(id, files) }
+                    onUi { done(result) }
+                }
+            },
+            render = { view ->
+                sessionStatus.text = view.text
+                countdownOverlay.text = view.countdown?.toString().orEmpty()
+                countdownOverlay.visibility = if (view.countdown != null) View.VISIBLE else View.GONE
+                updateControls()
+            },
+            log = { append(it) }
+        )
         engine = CanonEngine(this,object : CanonEngine.Ui {
             override fun state(text: String, canCapture: Boolean, canToggle: Boolean, liveWanted: Boolean) = onUi {
-                status.text = text; capture.isEnabled = canCapture; live.isEnabled = canToggle
+                status.text = text
+                engineCanCapture = canCapture; engineCanToggle = canToggle; engineLiveWanted = liveWanted
                 live.text = if(liveWanted) "Arrêter Live View" else "Démarrer Live View"
+                sequence.readiness(canCapture && liveWanted)
+                updateControls()
             }
             override fun log(text: String) = onUi { append(text) }
+            override fun interrupted(reason: String) = onUi { sequence.stop("Séance interrompue : $reason") }
             override fun frame(bitmap: Bitmap?, done: () -> Unit) {
                 runOnUiThread {
                     try { if(alive) preview.setImageBitmap(bitmap) } finally { done() }
@@ -89,10 +138,25 @@ class MainActivity : Activity() {
         registerPrivate(usbReceiver, IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         })
-        capture.setOnClickListener { engine.capture() }
-        live.setOnClickListener { engine.toggleLive() }
-        append("Photobooth 0.3.3 · ES PTP Camera 1.0.3 · diagnostic")
+        capture.setOnClickListener { if (!sequence.active) engine.capture() }
+        live.setOnClickListener { if (!sequence.active) engine.toggleLive() }
+        sessionStart.setOnClickListener { sequence.start() }
+        sessionStop.setOnClickListener { sequence.stop() }
+        updateControls()
+        sessionHandler.post(sessionTicker)
+        append("Photobooth 0.4 · ES PTP Camera 1.0.3 · diagnostic + séances")
         engine.start()
+    }
+    private fun updateControls() {
+        val active = sequence.active
+        capture.isEnabled = engineCanCapture && !active
+        live.isEnabled = engineCanToggle && !active
+        reconnect.isEnabled = !active
+        quit.isEnabled = !active
+        gallery.isEnabled = !active
+        sessionStart.isEnabled = engineCanCapture && engineLiveWanted && !active
+        sessionStop.isEnabled = active
+        sessionResult.isEnabled = !active && sequence.resultFiles().isNotEmpty()
     }
     private fun onUi(block: () -> Unit) { runOnUiThread { if(alive) block() } }
     private fun registerPrivate(receiver: BroadcastReceiver, filter: IntentFilter) {
@@ -122,23 +186,40 @@ class MainActivity : Activity() {
             }
             insets
         }
-        root.addView(text("PHOTOBOOTH V0.3.3 — Canon USB / PTP",20f))
+        root.addView(text("PHOTOBOOTH V0.4 — Canon USB / PTP",20f))
         status = text("Recherche du Canon…",16f,Color.rgb(145,220,180)); root.addView(status)
         metrics = text("Statistiques en attente",12f,Color.LTGRAY); root.addView(metrics)
         val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
         fun button(label:String) = Button(this).apply { text=label; isAllCaps=false; textSize=13f }
         capture=button("Prendre une photo").apply { isEnabled=false }
         live=button("Arrêter Live View").apply { isEnabled=false }
-        val reconnect=button("Reconnecter")
-        val quit=button("Quitter proprement")
+        reconnect=button("Reconnecter")
+        quit=button("Quitter proprement")
         quit.setOnClickListener { engine.quitGracefully { onUi { finish() } } }
         for(b in listOf(capture,live,reconnect,quit)) controls.addView(b,LinearLayout.LayoutParams(0,dp(54),1f))
         reconnect.setOnClickListener { engine.reconnect() }; root.addView(controls)
+        val sessionControls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        sessionStart = button("Séance 3 photos").apply { isEnabled = false }
+        sessionStop = button("Arrêter séance").apply { isEnabled = false }
+        sessionResult = button("Résultat séance").apply { isEnabled = false }
+        sessionResult.setOnClickListener { showSessionResult() }
+        sessionControls.addView(sessionStart); sessionControls.addView(sessionStop); sessionControls.addView(sessionResult)
+        sessionStatus = text("Séance automatique : 3 photos · 5 s", 13f, Color.rgb(145,220,180))
+        sessionControls.addView(sessionStatus, LinearLayout.LayoutParams(0,-2,1f))
+        root.addView(sessionControls)
         val images=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
         fun image() = ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
         val lv=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
         lv.addView(text("Live View",14f)); preview=image(); preview.contentDescription="Aperçu en direct"
-        lv.addView(preview,LinearLayout.LayoutParams(-1,0,1f))
+        val previewStack = FrameLayout(this)
+        previewStack.addView(preview, FrameLayout.LayoutParams(-1,-1))
+        countdownOverlay = text("", 80f).apply {
+            gravity = Gravity.CENTER; setBackgroundColor(Color.argb(110,0,0,0))
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        previewStack.addView(countdownOverlay, FrameLayout.LayoutParams(-1,-1))
+        lv.addView(previewStack,LinearLayout.LayoutParams(-1,0,1f))
         val result=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
         result.addView(text("Dernier JPEG sauvegardé (aperçu)",14f)); photo=image(); photo.contentDescription="Dernière photo reçue"
         result.addView(photo,LinearLayout.LayoutParams(-1,0,1f))
@@ -148,20 +229,50 @@ class MainActivity : Activity() {
         val logHeader=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
         logHeader.addView(text("Journal technique",14f),LinearLayout.LayoutParams(0,-2,1f))
         val copy=button("Copier le rapport")
-        val gallery=button("Galerie locale")
+        gallery=button("Galerie locale")
         gallery.setOnClickListener { showGallery() }
         logHeader.addView(gallery); logHeader.addView(copy); root.addView(logHeader)
         history=text("",11f,Color.LTGRAY).apply { typeface=android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true) }
         historyScroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(9,15,28)); addView(history) }
         root.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.3.3 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.4 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
         setContentView(root); root.requestApplyInsets()
     }
     private fun displayName(file: File): String = file.name.split('_', limit=3).getOrElse(2) { file.name }
+    private fun showSessionResult() {
+        val files = sequence.resultFiles()
+        if (sequence.active || files.isEmpty()) return
+        PhotoStore.io.execute {
+            val previews = files.map { file ->
+                try { store.preview(file) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+            }
+            onUi {
+                // Ignore an obsolete result if a new session started during loading.
+                if (!sequence.active && sequence.resultFiles() == files) {
+                    val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                    files.forEachIndexed { index, file ->
+                        val column = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                        val image = ImageView(this).apply {
+                            scaleType = ImageView.ScaleType.FIT_CENTER
+                            setBackgroundColor(Color.BLACK)
+                            setImageBitmap(previews[index])
+                            contentDescription = "Photo ${index+1}"
+                        }
+                        column.addView(image, LinearLayout.LayoutParams(-1, dp(160)))
+                        val label = text("Photo ${index+1} · ${displayName(file)}", 12f, Color.GRAY)
+                        column.addView(label)
+                        row.addView(column, LinearLayout.LayoutParams(0,-2,1f))
+                    }
+                    AlertDialog.Builder(this).setTitle("Résultat de la séance — ${files.size} JPEG")
+                        .setView(row).setPositiveButton("Fermer",null).show()
+                }
+            }
+        }
+    }
     private fun showGallery() {
         PhotoStore.io.execute {
             val files = store.files()
@@ -225,8 +336,13 @@ class MainActivity : Activity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState); exportFile?.let { outState.putString("exportFile", it.path) }
     }
+    override fun onStop() {
+        if (::sequence.isInitialized) sequence.stop("Application passée en arrière-plan — séance arrêtée")
+        super.onStop()
+    }
     override fun onDestroy() {
         alive=false
+        sessionHandler.removeCallbacks(sessionTicker)
         if(::engine.isInitialized) {
             unregisterReceiver(permissionReceiver); unregisterReceiver(usbReceiver); engine.close()
         }
