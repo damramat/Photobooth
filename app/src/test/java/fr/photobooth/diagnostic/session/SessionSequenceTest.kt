@@ -196,4 +196,22 @@ class SessionSequenceTest {
         }
         assertTrue(h.view.successful); assertFalse(h.view.resumable); assertEquals(3,h.calls)
     }
+    @Test fun tenSecondReviewIsHonoredEvenWhenCameraReady() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0),10000)
+        h.advance(0); h.captureOk(); h.commitOk(); h.sequence.readiness(true)
+        h.advance(9999); assertEquals(SessionSequence.Phase.REVIEW,h.view.phase); assertEquals(1,h.calls)
+        h.advance(1); assertEquals(SessionSequence.Phase.COUNTDOWN,h.view.phase)
+        h.advance(0); assertEquals(2,h.calls)
+    }
+    @Test fun zeroReviewDoesNotWaitWhenCameraReady() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0),0)
+        h.advance(0); h.captureOk(); h.sequence.readiness(true); h.commitOk()
+        assertEquals(SessionSequence.Phase.COUNTDOWN,h.view.phase)
+        h.advance(0); assertEquals(2,h.calls)
+    }
+    @Test fun rejectsReviewOverTenSeconds() {
+        val h=Harness(); h.sequence.readiness(true)
+        assertTrue(runCatching { h.sequence.start(listOf(0,0,0),10001) }.isFailure)
+        assertEquals(0,h.calls)
+    }
 }

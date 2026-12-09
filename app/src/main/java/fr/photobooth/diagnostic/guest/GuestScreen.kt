@@ -34,13 +34,17 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private val dark = Color.rgb(27,29,32)
     private val panel = Color.rgb(32,44,41)
     private val homePanel = FrameLayout(context)
+    private val homeBackground = backdropImage()
+    private val reviewBackground = backdropImage()
+    private val resultBackground = backdropImage()
+    private val resultRoot = FrameLayout(context)
     private val livePanel = FrameLayout(context)
     private val resultPanel = LinearLayout(context)
     private val title = label("", 42f, ink, true).apply { maxLines = 3 }
     private val subtitle = label("", 20f, muted).apply { maxLines = 3 }
     private val availability = ImageView(context).apply { scaleType = ImageView.ScaleType.CENTER_INSIDE }
     private var mode = GuestMode.CLASSIC
-    private var animation = CountdownAnimation.POP
+    private var animation = CountdownAnimation.PULSE
     private var lastDigit: Int? = null
     private val startButton = action("Mode classique", true) { mode = GuestMode.CLASSIC; start(mode) }
     private val fastButton = action("Mode rafale", false) { mode = GuestMode.FAST; start(mode) }
@@ -50,6 +54,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private var reviewing = false
     private val flashOverlay = View(context).apply { setBackgroundColor(Color.WHITE); visibility = GONE; isClickable = true; isFocusable = false }
     private var flashRunning = false
+    private var exposureDone = false
     private var flashEpoch = 0L
     private val reviewText = label("Photo enregistrée", 19f, ink, true)
     private val countdown = label("", 112f, Color.WHITE, true).apply { setShadowLayer(8f,0f,2f,Color.BLACK) }
@@ -63,7 +68,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private var resumeResult = false
     private val retry = action("Recommencer", false) { if (resumeResult) resume() else start(mode) }
     private val homeButton = action("Terminer", true, home)
-    private val montage = image("Planche de trois photos").apply { visibility = GONE; setBackgroundColor(Color.TRANSPARENT) }
+    private val montage = ReviewPhotoView(context).apply { contentDescription = "Planche de trois photos"; visibility = GONE; rotation = -1.5f }
     private var ready = false
     private var adminConfigured = false
     private var reviewBitmap: Bitmap? = null
@@ -81,11 +86,15 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
             }
             insets
         }
-        addView(homePanel, LayoutParams(-1,-1)); addView(livePanel, LayoutParams(-1,-1)); addView(resultPanel, LayoutParams(-1,-1))
+        addView(homePanel, LayoutParams(-1,-1)); addView(livePanel, LayoutParams(-1,-1)); addView(resultRoot, LayoutParams(-1,-1))
+        homePanel.addView(homeBackground, LayoutParams(-1,-1))
+        resultRoot.addView(resultBackground, LayoutParams(-1,-1))
+        resultRoot.addView(resultPanel, LayoutParams(-1,-1))
         val center = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(24),dp(10),dp(24),dp(10))
         }
         val brand = label("P H O T O B O O T H", 15f, gold, true)
+        listOf(brand, title, subtitle).forEach { it.setShadowLayer(dp(4).toFloat(),0f,dp(1).toFloat(),Color.BLACK) }
         center.addView(brand, LinearLayout.LayoutParams(-1,-2))
         center.addView(title, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(18) })
         center.addView(subtitle, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(10) })
@@ -104,10 +113,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         homePanel.addView(availability, LayoutParams(dp(19),dp(19),Gravity.TOP or Gravity.END).apply { topMargin = dp(23); rightMargin = dp(62) })
         livePanel.setBackgroundColor(Color.BLACK)
         livePanel.addView(liveImage, LayoutParams(-1,-1))
-        reviewPanel.addView(ImageView(context).apply {
-            setImageResource(R.drawable.guest_wood); scaleType = ImageView.ScaleType.CENTER_CROP
-            contentDescription = null; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-        }, LayoutParams(-1,-1))
+        reviewPanel.addView(reviewBackground, LayoutParams(-1,-1))
         reviewPanel.addView(reviewImage, LayoutParams(-2,-2,Gravity.CENTER).apply { setMargins(dp(48),dp(66),dp(48),dp(76)) })
         livePanel.addView(reviewPanel, LayoutParams(-1,-1))
         reviewPanel.visibility = GONE
@@ -118,19 +124,39 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         reviewText.background = rounded(Color.argb(215,20,27,26),16)
         livePanel.addView(stopButton, LayoutParams(-2,dp(52),Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16),0,dp(16),dp(16)) })
         resultPanel.apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(24),dp(20),dp(24),dp(18)) }
-        resultPanel.addView(resultTitle, LinearLayout.LayoutParams(-1,-2))
-        resultPanel.addView(resultMessage, LinearLayout.LayoutParams(-1,-2))
+        resultTitle.background = rounded(Color.argb(200,20,27,26),12)
+        resultMessage.background = rounded(Color.argb(180,20,27,26),12)
+        resultNote.background = rounded(Color.argb(180,20,27,26),12)
+        resultPanel.addView(resultTitle, LinearLayout.LayoutParams(-2,-2))
+        resultPanel.addView(resultMessage, LinearLayout.LayoutParams(-2,-2))
         val resultContent = FrameLayout(context)
         resultContent.addView(resultImages, LayoutParams(-1,-1))
-        resultContent.addView(montage, LayoutParams(-1,-1))
+        resultContent.addView(montage, LayoutParams(-2,-2,Gravity.CENTER).apply { setMargins(dp(24),dp(12),dp(24),dp(12)) })
         resultPanel.addView(resultContent, LinearLayout.LayoutParams(-1,0,1f).apply { topMargin = dp(8); bottomMargin = dp(8) })
-        resultPanel.addView(resultNote, LinearLayout.LayoutParams(-1,-2))
+        resultPanel.addView(resultNote, LinearLayout.LayoutParams(-2,-2))
         val buttons = LinearLayout(context).apply { gravity = Gravity.CENTER; orientation = LinearLayout.HORIZONTAL }
         buttons.addView(retry, LinearLayout.LayoutParams(0,dp(62),1f).apply { rightMargin = dp(8) })
         buttons.addView(homeButton, LinearLayout.LayoutParams(0,dp(62),1f).apply { leftMargin = dp(8) })
         resultPanel.addView(buttons, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(8) })
         addView(flashOverlay, LayoutParams(-1,-1))
+        backgrounds(BackdropPage.HOME, BackdropStyle.DARK, null)
+        backgrounds(BackdropPage.REVIEW, BackdropStyle.WOOD, null)
+        backgrounds(BackdropPage.RESULT, BackdropStyle.WOOD, null)
         showHome()
+    }
+    fun backgrounds(page: BackdropPage, style: BackdropStyle, bitmap: Bitmap?) {
+        val image = when (page) { BackdropPage.HOME -> homeBackground; BackdropPage.REVIEW -> reviewBackground; BackdropPage.RESULT -> resultBackground }
+        BackdropStore.apply(image, style, bitmap, page)
+    }
+    private fun backdropImage() = ImageView(context).apply {
+        scaleType = ImageView.ScaleType.CENTER_CROP; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+    fun exposureFinished() {
+        if (page == Page.LIVE && flashRunning) {
+            exposureDone = true
+            endFlash()
+            liveStatus.text = "Photo prise · enregistrement…"
+        }
     }
     fun welcome(title: String, subtitle: String) {
         this.title.text = title; this.subtitle.text = subtitle
@@ -179,7 +205,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         liveStatus.text = when (view.phase) {
             SessionSequence.Phase.COUNTDOWN -> "Photo ${view.count + 1} sur ${view.target} · Souriez !"
             SessionSequence.Phase.FLASH -> "Photo ${view.count + 1} sur ${view.target} · Souriez !"
-            SessionSequence.Phase.CAPTURING -> "Photo ${view.count + 1} sur ${view.target} · Ne bougez plus"
+            SessionSequence.Phase.CAPTURING -> if (exposureDone) "Photo prise · enregistrement…" else "Photo ${view.count + 1} sur ${view.target} · Ne bougez plus"
             SessionSequence.Phase.REVIEW -> "Photo ${view.count} sur ${view.target}"
             else -> "${view.count} sur ${view.target} · Un instant…"
         }
@@ -259,10 +285,10 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     }
     private fun beginFlash(id: String, index: Int) {
         if (flashRunning) return
-        flashRunning = true; val token = ++flashEpoch
+        exposureDone = false; flashRunning = true; val token = ++flashEpoch
         flashOverlay.animate().cancel(); flashOverlay.alpha = 0f; flashOverlay.visibility = VISIBLE
         flashBrightness(true)
-        flashOverlay.animate().alpha(1f).setInterpolator(DecelerateInterpolator()).setDuration(180).withEndAction {
+        flashOverlay.animate().alpha(1f).setInterpolator(DecelerateInterpolator()).setDuration(100).withEndAction {
             // Cross two UI frame boundaries at full opacity before allowing the shutter request.
             flashOverlay.postOnAnimation { flashOverlay.postOnAnimation {
                 if (flashRunning && token == flashEpoch && page == Page.LIVE) flashReady(id,index)
@@ -273,12 +299,12 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         if (!flashRunning) return
         flashRunning = false; val token = ++flashEpoch
         flashOverlay.animate().cancel()
-        flashOverlay.animate().alpha(0f).setInterpolator(DecelerateInterpolator()).setDuration(220).withEndAction {
+        flashOverlay.animate().alpha(0f).setInterpolator(DecelerateInterpolator()).setDuration(140).withEndAction {
             if (token == flashEpoch) { flashOverlay.visibility = GONE; flashBrightness(false) }
         }.start()
     }
     fun resetFlash() {
-        ++flashEpoch; flashRunning = false; flashOverlay.animate().cancel(); flashOverlay.alpha = 0f
+        ++flashEpoch; flashRunning = false; exposureDone = false; flashOverlay.animate().cancel(); flashOverlay.alpha = 0f
         flashOverlay.visibility = GONE; flashBrightness(false)
     }
     fun clearMedia(keepFlash: Boolean = false) {
@@ -292,7 +318,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         page = value
         homePanel.visibility = if (value == Page.HOME) VISIBLE else GONE
         livePanel.visibility = if (value == Page.LIVE) VISIBLE else GONE
-        resultPanel.visibility = if (value == Page.RESULT) VISIBLE else GONE
+        resultRoot.visibility = if (value == Page.RESULT) VISIBLE else GONE
     }
     private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
     private fun label(value: String, size: Float, color: Int, bold: Boolean = false) = TextView(context).apply {

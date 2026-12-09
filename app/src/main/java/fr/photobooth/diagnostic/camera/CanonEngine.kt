@@ -34,6 +34,7 @@ class CanonEngine(context: Context, private val ui: Ui) {
         fun stats(text: String)
         fun photo(bitmap: Bitmap?, label: String)
         fun interrupted(reason: String) = Unit
+        fun exposureFinished() = Unit
     }
     private val app = context.applicationContext
     private val photoStore = PhotoStore(app)
@@ -471,6 +472,7 @@ class CanonEngine(context: Context, private val ui: Ui) {
         val handle = objects.removeFirst(); currentHandle = handle; retrievalAt = now()
         if (captureQueued) { captureQueued = false; captureAt = 0; failSessionCapture("Objet externe reçu avant déclenchement"); ui.log("Capture locale annulée : objet externe reçu avant envoi") }
         val token = generation
+        val expectedSessionPhoto = phase == Phase.CAPTURE && !captureQueued && sessionCapture != null && captureAt != 0L
         transition(Phase.RETRIEVE,"Lecture de la photo $handle")
         try {
             c.retrieveImageInfo(object : Camera.RetrieveImageInfoListener {
@@ -479,6 +481,9 @@ class CanonEngine(context: Context, private val ui: Ui) {
                         if (token != generation || currentHandle != handle || phase != Phase.RETRIEVE) return@post
                         val name = objectInfo?.filename ?: "handle $handle"
                         ui.log("Objet reçu : $name")
+                        // A new JPEG object is evidence the exposure is over. Only notify presentation;
+                        // capture completion still requires full transfer, durable save and readiness.
+                        if (expectedSessionPhoto && (name.endsWith(".jpg",true) || name.endsWith(".jpeg",true))) ui.exposureFinished()
                         val startedAt = retrievalAt
                         val expected = objectInfo?.objectCompressedSize?.toLong()?.and(0xffffffffL)
                             ?.takeIf { it != 0L && it != 0xffffffffL }

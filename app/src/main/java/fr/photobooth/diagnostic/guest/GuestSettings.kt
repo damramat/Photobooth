@@ -12,16 +12,31 @@ internal class GuestSettings(context: Context) {
     val subtitle get() = prefs.getString("subtitle", "Souriez, créez de beaux souvenirs !") ?: ""
     val classicDelays get() = readDelays("classic", listOf(5, 3, 3))
     val fastDelays get() = readDelays("fast", listOf(2, 0, 0))
-    val animation get() = runCatching { CountdownAnimation.valueOf(prefs.getString("animation", "POP") ?: "POP") }.getOrDefault(CountdownAnimation.POP)
+    init {
+        // Migrate the previous default once, without overriding other explicitly chosen effects.
+        if (!prefs.getBoolean("impact_default_v07", false)) {
+            val edit = prefs.edit().putBoolean("impact_default_v07", true)
+            if (prefs.getString("animation", "POP") == "POP") edit.putString("animation", "PULSE")
+            edit.commit()
+        }
+    }
+    val animation get() = runCatching { CountdownAnimation.valueOf(prefs.getString("animation", "PULSE") ?: "PULSE") }.getOrDefault(CountdownAnimation.PULSE)
     private fun readDelays(key: String, defaults: List<Int>): List<Int> = defaults.mapIndexed { index, value ->
         prefs.getInt("${key}_$index", value).coerceIn(0, 30)
     }
+    val classicReview get() = prefs.getInt("classic_review", 2).coerceIn(0, 10)
+    val fastReview get() = prefs.getInt("fast_review", 0).coerceIn(0, 10)
+    fun backdrop(page: BackdropPage): BackdropStyle = runCatching {
+        BackdropStyle.valueOf(prefs.getString("background_${page.name}", page.defaultStyle.name) ?: page.defaultStyle.name)
+    }.getOrDefault(page.defaultStyle)
+    fun saveBackdrop(page: BackdropPage, style: BackdropStyle) = prefs.edit().putString("background_${page.name}", style.name).commit()
     val screenFlash get() = prefs.getBoolean("screen_flash", true)
     val legacyPinPossible get() = hasPin && !prefs.contains("pin_length")
-    fun save(title: String, subtitle: String, classic: List<Int>, fast: List<Int>, animation: CountdownAnimation, screenFlash: Boolean): Boolean {
+    fun save(title: String, subtitle: String, classic: List<Int>, fast: List<Int>, animation: CountdownAnimation, screenFlash: Boolean, classicReview: Int = 2, fastReview: Int = 0): Boolean {
+        require(classicReview in 0..10 && fastReview in 0..10)
         require(classic.size == 3 && fast.size == 3 && (classic + fast).all { it in 0..30 })
         val edit = prefs.edit().putString("title", title.trim().take(80).ifBlank { "Bienvenue au photobooth" })
-            .putString("subtitle", subtitle.trim().take(140)).putString("animation", animation.name).putBoolean("screen_flash", screenFlash)
+            .putString("subtitle", subtitle.trim().take(140)).putString("animation", animation.name).putBoolean("screen_flash", screenFlash).putInt("classic_review", classicReview).putInt("fast_review", fastReview)
         classic.forEachIndexed { index, value -> edit.putInt("classic_$index", value) }
         fast.forEachIndexed { index, value -> edit.putInt("fast_$index", value) }
         return edit.commit()

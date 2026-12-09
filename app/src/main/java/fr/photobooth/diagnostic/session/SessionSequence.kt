@@ -48,7 +48,7 @@ internal class SessionSequence(
 
     fun start(delays: List<Int>, reviewMillis: Long = 0, flash: Boolean = false) {
         if (active || !ready) return
-        require(delays.size in 1..4 && delays.all { it in 0..30 } && reviewMillis in 0..5000)
+        require(delays.size in 1..4 && delays.all { it in 0..30 } && reviewMillis in 0..10000)
         this.reviewMillis = reviewMillis; successful = false
         flashEnabled = flash; resumeRequested = false; resumable = false
         id = UUID.randomUUID().toString(); target = delays.size; this.delays = delays.toList()

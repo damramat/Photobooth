@@ -26,6 +26,10 @@ import fr.photobooth.diagnostic.guest.GuestScreen
 import fr.photobooth.diagnostic.guest.GuestSettings
 import fr.photobooth.diagnostic.guest.GuestMode
 import fr.photobooth.diagnostic.guest.CountdownAnimation
+import fr.photobooth.diagnostic.guest.BackdropPage
+import fr.photobooth.diagnostic.guest.BackdropStyle
+import fr.photobooth.diagnostic.guest.BackdropStore
+import android.widget.AdapterView
 import fr.photobooth.diagnostic.session.MontageStore
 import android.widget.Spinner
 import android.widget.ArrayAdapter
@@ -82,6 +86,8 @@ class MainActivity : Activity() {
     private lateinit var sequence: SessionSequence
     private lateinit var guest: GuestScreen
     private lateinit var guestSettings: GuestSettings
+    private val backdropBitmaps = mutableMapOf<BackdropPage, Bitmap?>()
+    private var backdropBusy = false
     private lateinit var adminRoot: LinearLayout
     private lateinit var shell: FrameLayout
     private var adminMode = false
@@ -143,6 +149,7 @@ class MainActivity : Activity() {
         guestSettings = GuestSettings(this)
         canonDetected = hasCanonUsb()
         buildUi()
+        loadBackdrops()
         val sessions = SessionStore(this)
         sequence = SessionSequence(
             now = { SystemClock.elapsedRealtime() },
@@ -179,6 +186,7 @@ class MainActivity : Activity() {
                 updateControls()
             }
             override fun log(text: String) = onUi { append(text) }
+            override fun exposureFinished() = onUi { if (!adminMode) guest.exposureFinished() }
             override fun interrupted(reason: String) = onUi { sequence.stop("Séance interrompue : $reason") }
             override fun frame(bitmap: Bitmap?, done: () -> Unit) {
                 runOnUiThread {
@@ -206,7 +214,7 @@ class MainActivity : Activity() {
         sessionStop.setOnClickListener { sequence.stop() }
         updateControls()
         sessionHandler.post(sessionTicker)
-        append("Photobooth 0.6.1 · ES PTP Camera 1.0.3 · invités + administration")
+        append("Photobooth 0.7 · ES PTP Camera 1.0.3 · invités + administration")
         engine.start()
         applyWindowMode()
         // First installation has no default PIN. Owner must set one before guest captures.
@@ -259,7 +267,7 @@ class MainActivity : Activity() {
             insets
         }
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(text("PHOTOBOOTH V0.6.1 — Administration",18f), LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(text("PHOTOBOOTH V0.7 — Administration",18f), LinearLayout.LayoutParams(0,-2,1f))
         returnToGuests = Button(this).apply { text = "Mode invités"; isAllCaps = false; setOnClickListener { if (!sequence.active) leaveAdmin() } }
         settingsButton = Button(this).apply { text = "Paramètres"; isAllCaps = false; setOnClickListener { if (!sequence.active) showSettings() } }
         header.addView(settingsButton); header.addView(returnToGuests); root.addView(header)
@@ -312,7 +320,7 @@ class MainActivity : Activity() {
         historyScroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(9,15,28)); addView(history) }
         root.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.6.1 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.7 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
@@ -332,7 +340,7 @@ class MainActivity : Activity() {
         sessionHandler.removeCallbacks(guestTimeout); guestResultToken++
         guest.showLive(mode)
         val fast = mode == GuestMode.FAST
-        sequence.start(if (fast) guestSettings.fastDelays else guestSettings.classicDelays, reviewMillis = if (fast) 0L else 2000L, flash = guestSettings.screenFlash)
+        sequence.start(if (fast) guestSettings.fastDelays else guestSettings.classicDelays, reviewMillis = (if (fast) guestSettings.fastReview else guestSettings.classicReview) * 1000L, flash = guestSettings.screenFlash)
         // Defensive: the sequence may refuse a start if readiness changed.
         if (!sequence.active) showGuestHome()
         updateControls()
@@ -576,6 +584,12 @@ class MainActivity : Activity() {
                 addView(col,LinearLayout.LayoutParams(0,-2,1f))
             }
         }
+        val reviewClassic = delayFields(listOf(guestSettings.classicReview)).single()
+        val reviewFast = delayFields(listOf(guestSettings.fastReview)).single()
+        val backdropButton = Button(this).apply {
+            text = "Personnaliser les fonds et prévisualiser"; isAllCaps = false
+            setOnClickListener { showBackdropSettings() }
+        }
         val animation = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, CountdownAnimation.values().map { it.label })
             setSelection(guestSettings.animation.ordinal)
@@ -584,7 +598,11 @@ class MainActivity : Activity() {
         val fields = dialogFields(text("Titre de l’accueil",14f),title,text("Sous-titre (facultatif)",14f),subtitle,
             text("Mode classique — secondes (0 à 30)",14f),delayRow(classic),
             text("Mode rafale — secondes (0 à 30)",14f),delayRow(fast),
-            text("0 = aucun compte à rebours. La sauvegarde et la stabilisation restent obligatoires. Le mode rafale n’affiche pas les aperçus intermédiaires.",13f),
+            text("0 = aucun compte à rebours. La sauvegarde et la stabilisation restent obligatoires.",13f),
+            text("Aperçu entre les photos — classique (0 à 10 s)",14f),reviewClassic,
+            text("Aperçu entre les photos — rafale (0 à 10 s)",14f),reviewFast,
+            text("0 = aucun aperçu intermédiaire. Les résultats restent affichés en fin de séance.",13f),
+            backdropButton,
             text("Animation du compte à rebours",14f),animation,flash,
             text("Le flash augmente temporairement la luminosité de l’écran avant le déclenchement.",13f))
         val scroll = ScrollView(this).apply { addView(fields) }
@@ -595,14 +613,148 @@ class MainActivity : Activity() {
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val invalid = (classic + fast).firstOrNull { (it.text.toString().toIntOrNull() ?: -1) !in 0..30 }
                 if (invalid != null) { invalid.error = "0 à 30 secondes"; invalid.requestFocus() }
+                else if ((reviewClassic.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewClassic.error = "0 à 10 secondes"; reviewClassic.requestFocus() }
+                else if ((reviewFast.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewFast.error = "0 à 10 secondes"; reviewFast.requestFocus() }
                 else if (guestSettings.save(title.text.toString(),subtitle.text.toString(),
                         classic.map { it.text.toString().toInt() }, fast.map { it.text.toString().toInt() },
-                        CountdownAnimation.values()[animation.selectedItemPosition],flash.isChecked)) {
+                        CountdownAnimation.values()[animation.selectedItemPosition],flash.isChecked,reviewClassic.text.toString().toInt(),reviewFast.text.toString().toInt())) {
                     guest.welcome(guestSettings.title,guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); dialog.dismiss()
                 } else title.error = "Enregistrement impossible"
             }
         }
         dialog.show()
+    }
+    private fun loadBackdrops() {
+        PhotoStore.io.execute {
+            val backgrounds = BackdropPage.values().associateWith { page ->
+                try { BackdropStore(this).load(page) } catch (_: OutOfMemoryError) { null }
+            }
+            onUi {
+                backdropBitmaps.putAll(backgrounds)
+                applyBackdrops()
+            }
+        }
+    }
+    private fun applyBackdrops() {
+        BackdropPage.values().forEach { page -> guest.backgrounds(page, guestSettings.backdrop(page), backdropBitmaps[page]) }
+    }
+    private fun showBackdropSettings(initial: BackdropPage = BackdropPage.HOME) {
+        if (!adminMode || sequence.active || backdropBusy) return
+        val pages = BackdropPage.values()
+        val styles = BackdropStyle.values()
+        val pageSelect = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, pages.map { it.label })
+            setSelection(initial.ordinal)
+        }
+        val styleSelect = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, styles.map { it.label })
+            setSelection(guestSettings.backdrop(initial).ordinal)
+        }
+        val preview = FrameLayout(this)
+        val picture = ImageView(this)
+        val demo = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(12),dp(8),dp(12),dp(8)) }
+        preview.addView(picture, FrameLayout.LayoutParams(-1,-1))
+        preview.addView(demo, FrameLayout.LayoutParams(-1,-1))
+        val description = text("Aperçu indicatif · cadrage du fond adapté à l’écran",12f)
+        fun selectedPage() = pages[pageSelect.selectedItemPosition.coerceIn(0,pages.lastIndex)]
+        fun selectedStyle() = styles[styleSelect.selectedItemPosition.coerceIn(0,styles.lastIndex)]
+        fun demoLabel(label: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+            text = label; textSize = size; gravity = Gravity.CENTER; setTextColor(color); setPadding(dp(6),dp(3),dp(6),dp(3))
+            setShadowLayer(3f,0f,1f,Color.BLACK)
+        }
+        fun refresh() {
+            val page = selectedPage(); val style = selectedStyle()
+            BackdropStore.apply(picture, style, backdropBitmaps[page],page)
+            demo.removeAllViews()
+            if (page == BackdropPage.HOME) {
+                demo.addView(demoLabel("P H O T O B O O T H",10f,0xffdec191.toInt()))
+                demo.addView(demoLabel(guestSettings.title,19f))
+                if (guestSettings.subtitle.isNotBlank()) demo.addView(demoLabel(guestSettings.subtitle,11f))
+                val row = LinearLayout(this).apply { gravity = Gravity.CENTER }
+                listOf("Mode classique", "Mode rafale").forEachIndexed { index, label ->
+                    row.addView(demoLabel(label,11f,if(index==0) Color.BLACK else Color.WHITE).apply {
+                        background = GradientDrawable().apply { setColor(if(index==0) 0xffdec191.toInt() else 0xff202c29.toInt()); cornerRadius = dp(8).toFloat() }
+                    },LinearLayout.LayoutParams(-2,-2).apply { setMargins(dp(4),dp(8),dp(4),0) })
+                }
+                demo.addView(row)
+            } else {
+                demo.addView(demoLabel(if(page==BackdropPage.REVIEW) "Photo 1 sur 3" else "Vos photos sont prêtes !",15f))
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(dp(7),dp(7),dp(7),dp(12))
+                    setBackgroundColor(0xfffaf8f1.toInt()); elevation=dp(5).toFloat(); rotation=if(page==BackdropPage.REVIEW) -3f else -1.5f
+                }
+                val rowCount = if(page==BackdropPage.REVIEW) 1 else 2
+                repeat(rowCount) { rowIndex ->
+                    val row = LinearLayout(this).apply { gravity=Gravity.CENTER }
+                    repeat(rowCount) { col ->
+                        val sample = TextView(this).apply {
+                            text=if(rowCount==1) "Votre photo" else if(rowIndex==1 && col==1) "Votre texte" else "Photo ${rowIndex*2+col+1}"
+                            gravity=Gravity.CENTER; textSize=12f; setTextColor(Color.WHITE)
+                            setBackgroundColor(if(rowIndex==1 && col==1) 0xff776a57.toInt() else 0xff758579.toInt())
+                        }
+                        row.addView(sample,LinearLayout.LayoutParams(if(rowCount==1) dp(160) else dp(76),if(rowCount==1) dp(90) else dp(41)).apply { setMargins(dp(2),dp(2),dp(2),dp(2)) })
+                    }
+                    card.addView(row)
+                }
+                demo.addView(card)
+                demo.addView(demoLabel(if(page==BackdropPage.REVIEW) "Votre photo" else "Recommencer        Terminer",11f))
+            }
+            description.text = if(style==BackdropStyle.CUSTOM && backdropBitmaps[page]==null) "Aucune image importée pour cet écran." else "Aperçu indicatif · le fond est recadré à la taille de l’écran."
+        }
+        var lastPage = initial
+        val listener = object : AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if(parent === pageSelect && selectedPage()!=lastPage) {
+                    lastPage=selectedPage(); styleSelect.setSelection(guestSettings.backdrop(lastPage).ordinal)
+                }
+                refresh()
+            }
+        }
+        pageSelect.onItemSelectedListener = listener; styleSelect.onItemSelectedListener = listener
+        val fields = dialogFields(text("Écran",14f),pageSelect,text("Fond",14f),styleSelect)
+        fields.addView(preview,LinearLayout.LayoutParams(-1,dp(210)).apply { topMargin=dp(8) })
+        fields.addView(description)
+        val dialog = AlertDialog.Builder(this).setTitle("Fonds de l’interface")
+            .setView(ScrollView(this).apply { addView(fields) })
+            .setPositiveButton("Appliquer",null).setNegativeButton("Fermer",null)
+            .setNeutralButton("Importer et appliquer",null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val page = selectedPage(); val style = selectedStyle()
+                if (style==BackdropStyle.CUSTOM && backdropBitmaps[page]==null) { description.text="Importez d’abord une image."; return@setOnClickListener }
+                if (guestSettings.saveBackdrop(page,style)) { applyBackdrops(); description.text="Fond appliqué à ${page.label}." }
+                else description.text="Enregistrement impossible."
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val page = selectedPage()
+                try {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/*" }, 310+page.ordinal)
+                    dialog.dismiss()
+                } catch (e: Exception) { description.text="Sélecteur d’images inaccessible." }
+            }
+        }
+        dialog.show(); refresh()
+    }
+    private fun importBackdrop(page: BackdropPage, uri: android.net.Uri) {
+        if (!adminMode || backdropBusy) return
+        backdropBusy=true
+        PhotoStore.io.execute {
+            val result=runCatching {
+                val storage=BackdropStore(this)
+                storage.importImage(page,uri)
+                storage.load(page) ?: error("Image enregistrée mais illisible")
+            }
+            onUi {
+                backdropBusy=false
+                if(result.isSuccess) {
+                    backdropBitmaps[page]=result.getOrThrow()
+                    if(guestSettings.saveBackdrop(page,BackdropStyle.CUSTOM)) { applyBackdrops(); Toast.makeText(this,"Fond importé",Toast.LENGTH_SHORT).show() }
+                    else Toast.makeText(this,"Fond importé, réglage non enregistré",Toast.LENGTH_LONG).show()
+                } else Toast.makeText(this,"Import impossible : ${result.exceptionOrNull()?.message}",Toast.LENGTH_LONG).show()
+                if(adminMode && !isFinishing) showBackdropSettings(page)
+            }
+        }
     }
     private fun displayName(file: File): String = file.name.split('_', limit=3).getOrElse(2) { file.name }
     private fun showSessionResult() {
@@ -690,6 +842,13 @@ class MainActivity : Activity() {
     @Deprecated("Uses Android's document picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
+        if (requestCode in 310..312) {
+            val page=BackdropPage.values()[requestCode-310]
+            val uri=data?.data
+            if(resultCode==RESULT_OK && uri!=null) importBackdrop(page,uri)
+            else if(adminMode) showBackdropSettings(page)
+            return
+        }
         if (requestCode != 301) return
         val file = exportFile; exportFile = null
         val uri = data?.data
