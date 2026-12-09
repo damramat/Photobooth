@@ -38,22 +38,38 @@ internal class MontageSettings(context: Context) {
     fun deleteDraft(name: String) { File(assets,name).delete() }
     fun importAsset(uri: Uri): String {
         val resolver=app.contentResolver
-        val bitmap=if(Build.VERSION.SDK_INT>=28) {
-            ImageDecoder.decodeBitmap(ImageDecoder.createSource(resolver,uri)) { decoder,info,_ ->
-                val w=info.size.width; val h=info.size.height
-                require(w>0 && h>0)
-                val s=minOf(1.0,1800.0/maxOf(w,h))
-                decoder.setTargetSize((w*s).toInt().coerceAtLeast(1),(h*s).toInt().coerceAtLeast(1))
-                decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE
+        // Copy once from the document provider: some providers return non-seekable streams.
+        val temporary=File.createTempFile("montage_import_",".img",app.cacheDir)
+        val bitmap=try {
+            resolver.openInputStream(uri)?.use { input ->
+                temporary.outputStream().use { out ->
+                    val buffer=ByteArray(64*1024); var total=0L
+                    while(true) {
+                        val n=input.read(buffer); if(n<0) break
+                        total+=n; require(total<=48L*1024*1024) { "Image trop volumineuse (48 Mo maximum)" }
+                        out.write(buffer,0,n)
+                    }
+                    require(total>0) { "Fichier vide" }
+                }
+            } ?: error("Le fournisseur ne donne pas accès à l’image")
+            val decoded=if(Build.VERSION.SDK_INT>=28) runCatching {
+                ImageDecoder.decodeBitmap(ImageDecoder.createSource(temporary)) { decoder,info,_ ->
+                    val w=info.size.width; val h=info.size.height
+                    require(w>0 && h>0)
+                    val scale=minOf(1.0,1800.0/maxOf(w,h))
+                    decoder.setTargetSize((w*scale).toInt().coerceAtLeast(1),(h*scale).toInt().coerceAtLeast(1))
+                    decoder.allocator=ImageDecoder.ALLOCATOR_SOFTWARE
+                }
+            }.getOrNull() else null
+            decoded ?: run {
+                val bounds=BitmapFactory.Options().apply { inJustDecodeBounds=true }
+                BitmapFactory.decodeFile(temporary.path,bounds)
+                require(bounds.outWidth>0 && bounds.outHeight>0) { "Image illisible : utilisez un fichier JPEG ou PNG" }
+                var sample=1
+                while(maxOf(bounds.outWidth,bounds.outHeight).toLong()/sample>1800L) sample*=2
+                BitmapFactory.decodeFile(temporary.path,BitmapFactory.Options().apply { inSampleSize=sample; inPreferredConfig=Bitmap.Config.ARGB_8888 }) ?: error("Image illisible")
             }
-        } else {
-            val bounds=BitmapFactory.Options().apply { inJustDecodeBounds=true }
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it,null,bounds) }
-            require(bounds.outWidth>0 && bounds.outHeight>0) { "Image illisible" }
-            var sample=1
-            while(maxOf(bounds.outWidth,bounds.outHeight)/sample>1800) sample*=2
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it,null,BitmapFactory.Options().apply { inSampleSize=sample }) } ?: error("Image illisible")
-        }
+        } finally { temporary.delete() }
         try {
             check(assets.isDirectory || assets.mkdirs())
             val name="${UUID.randomUUID()}.png"

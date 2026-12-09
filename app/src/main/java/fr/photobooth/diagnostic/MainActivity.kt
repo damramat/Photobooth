@@ -1,6 +1,7 @@
 package fr.photobooth.diagnostic
 
 import android.app.Activity
+import fr.photobooth.diagnostic.admin.AdminUi
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -93,6 +94,14 @@ class MainActivity : Activity() {
     private val backdropBitmaps = mutableMapOf<BackdropPage, Bitmap?>()
     private var backdropBusy = false
     private lateinit var adminRoot: LinearLayout
+    private lateinit var adminUi: AdminUi
+    private lateinit var adminBody: FrameLayout
+    private lateinit var diagnosticPage: LinearLayout
+    private val navigation = linkedMapOf<String, Button>()
+    private var adminPage = "diagnostic"
+    private var adminRequest = 0L
+    private var settingsDraftDirty:(()->Boolean)? = null
+    private val galleryIo = java.util.concurrent.Executors.newSingleThreadExecutor()
     private lateinit var shell: FrameLayout
     private var adminMode = false
     private var originalBrightness: Float? = null
@@ -218,7 +227,7 @@ class MainActivity : Activity() {
         sessionStop.setOnClickListener { sequence.stop() }
         updateControls()
         sessionHandler.post(sessionTicker)
-        append("Photobooth 0.8 · ES PTP Camera 1.0.3 · invités + administration")
+        append("Photobooth 0.8.1 · ES PTP Camera 1.0.3 · invités + administration")
         engine.start()
         applyWindowMode()
         // First installation has no default PIN. Owner must set one before guest captures.
@@ -236,6 +245,7 @@ class MainActivity : Activity() {
         sessionResult.isEnabled = !active && sequence.resultFiles().isNotEmpty()
         returnToGuests.isEnabled = !active
         settingsButton.isEnabled = !active
+        navigation.values.forEach { it.isEnabled = !active }
         val diagnostic = status.text.toString()
         val unavailable = !canonDetected || listOf("Canon absent", "Canon déconnecté", "Autorisation USB refusée", "Autorisation USB nécessaire", "Demande USB impossible", "Trois tentatives", "Reconnexion suspendue").any { diagnostic.startsWith(it) }
         guest.readiness(engineCanCapture && engineLiveWanted && !active, guestSettings.hasPin, unavailable)
@@ -256,9 +266,10 @@ class MainActivity : Activity() {
         text = value; textSize = size; setTextColor(color); setPadding(dp(6),dp(3),dp(6),dp(3))
     }
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(17,24,39))
-        }
+        adminUi = AdminUi(this)
+        val root = adminUi.column().apply { setBackgroundColor(adminUi.bg) }
+        val console = adminUi.column(12)
+        diagnosticPage = console
         // Respect navigation/status bar insets even with target SDK 37.
         root.setOnApplyWindowInsetsListener { v, insets ->
             if(Build.VERSION.SDK_INT>=30) {
@@ -270,31 +281,54 @@ class MainActivity : Activity() {
             }
             insets
         }
-        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(text("PHOTOBOOTH V0.8 — Administration",18f), LinearLayout.LayoutParams(0,-2,1f))
-        returnToGuests = Button(this).apply { text = "Mode invités"; isAllCaps = false; setOnClickListener { if (!sequence.active) leaveAdmin() } }
-        settingsButton = Button(this).apply { text = "Paramètres"; isAllCaps = false; setOnClickListener { if (!sequence.active) showSettings() } }
-        header.addView(settingsButton); header.addView(returnToGuests); root.addView(header)
-        status = text("Recherche du Canon…",16f,Color.rgb(145,220,180)); root.addView(status)
-        metrics = text("Statistiques en attente",12f,Color.LTGRAY); root.addView(metrics)
+        val header = adminUi.row()
+        header.addView(adminUi.header("Photobooth", "Administration · V0.8.1"), LinearLayout.LayoutParams(0,-2,1f))
+        returnToGuests = adminUi.button("Mode invités",true) { if (!sequence.active) requestAdminNavigation { leaveAdmin() } }
+        header.addView(returnToGuests); root.addView(header,LinearLayout.LayoutParams(-1,-2).apply { setMargins(dp(12),dp(8),dp(12),dp(12)) })
+        val content = adminUi.row().apply { gravity=Gravity.TOP }
+        val nav = adminUi.column(8).apply { background=adminUi.rounded(adminUi.surface) }
+        fun item(id:String,title:String,action:()->Unit): Button = adminUi.button(title) { requestAdminNavigation(action) }.also {
+            navigation[id]=it; adminUi.add(nav,it,6)
+        }
+        item("diagnostic","Diagnostic") { showDiagnostic() }
+        settingsButton=item("settings","Prise de vue") { showSettings() }
+        item("backgrounds","Fonds interface") { showBackdropSettings() }
+        item("montages","Modèles de planche") { showMontageModes() }
+        item("gallery","Galerie") { showGallery() }
+        item("security","Sécurité / PIN") { showSecurity() }
+        adminBody=FrameLayout(this)
+        val horizontal = resources.configuration.screenWidthDp >= 700
+        if(horizontal) {
+            content.addView(nav,LinearLayout.LayoutParams(dp(190),-1).apply { rightMargin=dp(8) })
+            content.addView(adminBody,LinearLayout.LayoutParams(0,-1,1f))
+            root.addView(content,LinearLayout.LayoutParams(-1,0,1f))
+        } else {
+            val strip=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+            navigation.values.forEach { nav.removeView(it); strip.addView(it,LinearLayout.LayoutParams(-2,-2).apply { rightMargin=dp(6) }) }
+            root.addView(android.widget.HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled=false; addView(strip) })
+            root.addView(adminBody,LinearLayout.LayoutParams(-1,0,1f))
+        }
+        val connectionCard=adminUi.card("Connexion Canon", "État et performances en temps réel")
+        status = text("Recherche du Canon…",16f,Color.rgb(145,220,180)); connectionCard.addView(status)
+        metrics = text("Statistiques en attente",12f,Color.LTGRAY); connectionCard.addView(metrics)
+        console.addView(connectionCard)
         val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
-        fun button(label:String) = Button(this).apply { text=label; isAllCaps=false; textSize=13f }
+        fun button(label:String) = adminUi.button(label)
         capture=button("Prendre une photo").apply { isEnabled=false }
         live=button("Arrêter Live View").apply { isEnabled=false }
         reconnect=button("Reconnecter")
         quit=button("Quitter proprement")
         quit.setOnClickListener { engine.quitGracefully { onUi { finish() } } }
-        for(b in listOf(capture,live,reconnect,quit)) controls.addView(b,LinearLayout.LayoutParams(0,dp(54),1f))
-        reconnect.setOnClickListener { engine.reconnect() }; root.addView(controls)
+        adminUi.pair(controls,capture,live,reconnect,quit)
+        reconnect.setOnClickListener { engine.reconnect() }; adminUi.add(console,controls)
         val sessionControls = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         sessionStart = button("Séance 3 photos").apply { isEnabled = false }
         sessionStop = button("Arrêter séance").apply { isEnabled = false }
         sessionResult = button("Résultat séance").apply { isEnabled = false }
         sessionResult.setOnClickListener { showSessionResult() }
-        sessionControls.addView(sessionStart); sessionControls.addView(sessionStop); sessionControls.addView(sessionResult)
+        adminUi.pair(sessionControls,sessionStart,sessionStop,sessionResult)
         sessionStatus = text("Séance de diagnostic · délais classiques", 13f, Color.rgb(145,220,180))
-        sessionControls.addView(sessionStatus, LinearLayout.LayoutParams(0,-2,1f))
-        root.addView(sessionControls)
+        adminUi.add(console,sessionControls); console.addView(sessionStatus)
         val images=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
         fun image() = ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
         val lv=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
@@ -313,22 +347,23 @@ class MainActivity : Activity() {
         result.addView(photo,LinearLayout.LayoutParams(-1,0,1f))
         photoLabel=text("Aucune photo reçue",12f); photoLabel.maxLines=4; result.addView(photoLabel)
         images.addView(lv,LinearLayout.LayoutParams(0,-1,2f)); images.addView(result,LinearLayout.LayoutParams(0,-1,1f).apply { leftMargin=dp(6) })
-        root.addView(images,LinearLayout.LayoutParams(-1,0,1f))
+        console.addView(images,LinearLayout.LayoutParams(-1,0,1f))
         val logHeader=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
         logHeader.addView(text("Journal technique",14f),LinearLayout.LayoutParams(0,-2,1f))
         val copy=button("Copier le rapport")
         gallery=button("Galerie locale")
-        gallery.setOnClickListener { showGallery() }
-        logHeader.addView(gallery); logHeader.addView(copy); root.addView(logHeader)
+        gallery.setOnClickListener { requestAdminNavigation { showGallery() } }
+        logHeader.addView(gallery); logHeader.addView(copy); console.addView(logHeader)
         history=text("",11f,Color.LTGRAY).apply { typeface=android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true) }
-        historyScroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(9,15,28)); addView(history) }
-        root.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
+        historyScroll=ScrollView(this).apply { background=adminUi.rounded(0xff0d131b.toInt()); addView(history) }
+        console.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.8 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.8.1 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
         adminRoot = root
+        showDiagnostic()
         guest = GuestScreen(this, start = { mode -> startGuestSession(mode) }, stop = { sequence.stop(allowResume = true) },
             admin = { requestAdmin() }, home = { showGuestHome() }, resume = { resumeGuestSession() },
             flashReady = { id, index -> sequence.flashReady(id,index) }, flashBrightness = { setFlashBrightness(it) })
@@ -338,6 +373,35 @@ class MainActivity : Activity() {
         }
         adminRoot.visibility = View.GONE
         setContentView(shell); shell.requestApplyInsets()
+    }
+    private fun showAdminPage(id:String,view:View) {
+        adminRequest++
+        settingsDraftDirty=null
+        currentFocus?.let { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(it.windowToken,0); it.clearFocus() }
+        adminPage=id
+        adminBody.removeAllViews()
+        adminBody.addView(view,FrameLayout.LayoutParams(-1,-1))
+        navigation.forEach { (key,b) ->
+            b.backgroundTintList=android.content.res.ColorStateList.valueOf(if(key==id) adminUi.accent else adminUi.raised)
+            b.setTextColor(if(key==id) adminUi.bg else adminUi.ink)
+        }
+    }
+    private fun showDiagnostic() = showAdminPage("diagnostic",diagnosticPage)
+    private fun requestAdminNavigation(action:()->Unit) {
+        if(sequence.active || backdropBusy) return
+        val editor=montageEditor
+        if(editor!=null) editor.requestClose(action)
+        else if(settingsDraftDirty?.invoke()==true) AlertDialog.Builder(this).setTitle("Réglages non enregistrés")
+            .setMessage("Quitter cette page sans appliquer les modifications ?").setNegativeButton("Rester",null)
+            .setPositiveButton("Abandonner") { _,_->action() }.show()
+        else action()
+    }
+    private fun showSecurity() {
+        val body=adminUi.column(16)
+        body.addView(adminUi.header("Sécurité", "Accès à l’administration de la borne"))
+        val card=adminUi.card("Code PIN", "Code de quatre chiffres. Les invités ne peuvent pas accéder aux réglages sans le PIN.")
+        adminUi.add(card,adminUi.button("Modifier le PIN",true) { configurePin(false) })
+        adminUi.add(body,card,20); showAdminPage("security",adminUi.scroll(body))
     }
     private fun startGuestSession(mode: GuestMode) {
         if (adminMode || sequence.active || !engineCanCapture || !engineLiveWanted || !guestSettings.hasPin) return
@@ -409,11 +473,12 @@ class MainActivity : Activity() {
         if (sequence.active) return
         adminMode = true; guestNeedsLive = false; guestResultToken++; sessionHandler.removeCallbacks(guestTimeout)
         guest.showHome(); guest.visibility = View.GONE; adminRoot.visibility = View.VISIBLE
+        showDiagnostic()
         applyWindowMode(); updateControls()
     }
     private fun leaveAdmin() {
         if (sequence.active) return
-        adminMode = false; preview.setImageDrawable(null)
+        adminMode = false; adminRequest++; showDiagnostic(); preview.setImageDrawable(null)
         adminRoot.visibility = View.GONE; guest.visibility = View.VISIBLE
         showGuestHome(); applyWindowMode()
         // Resume preview if an administrator deliberately paused it in the console.
@@ -444,7 +509,7 @@ class MainActivity : Activity() {
     override fun onBackPressed() {
         if (!::guest.isInitialized) return
         if (sequence.active) { if (!adminMode) sequence.stop(allowResume = true); return }
-        if (adminMode) leaveAdmin()
+        if (adminMode) requestAdminNavigation { if(adminPage!="diagnostic") showDiagnostic() else leaveAdmin() }
         else if (guest.page == GuestScreen.Page.RESULT) showGuestHome()
     }
     private fun pinInput(max: Int = 4) = EditText(this).apply {
@@ -590,62 +655,67 @@ class MainActivity : Activity() {
         }
         val reviewClassic = delayFields(listOf(guestSettings.classicReview)).single()
         val reviewFast = delayFields(listOf(guestSettings.fastReview)).single()
-        val backdropButton = Button(this).apply {
-            text = "Personnaliser les fonds et prévisualiser"; isAllCaps = false
-            setOnClickListener { showBackdropSettings() }
-        }
-        val montageButton = Button(this).apply {
-            text = "Personnaliser les planches photo"; isAllCaps = false
-            setOnClickListener { showMontageModes() }
-        }
         val animation = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, CountdownAnimation.values().map { it.label })
             setSelection(guestSettings.animation.ordinal)
         }
         val flash = CheckBox(this).apply { text = "Flash blanc à la prise de vue"; isChecked = guestSettings.screenFlash }
-        val fields = dialogFields(text("Titre de l’accueil",14f),title,text("Sous-titre (facultatif)",14f),subtitle,
-            text("Mode classique — secondes (0 à 30)",14f),delayRow(classic),
-            text("Mode rafale — secondes (0 à 30)",14f),delayRow(fast),
-            text("0 = aucun compte à rebours. La sauvegarde et la stabilisation restent obligatoires.",13f),
-            text("Aperçu entre les photos — classique (0 à 10 s)",14f),reviewClassic,
-            text("Aperçu entre les photos — rafale (0 à 10 s)",14f),reviewFast,
-            text("0 = aucun aperçu intermédiaire. Les résultats restent affichés en fin de séance.",13f),
-            backdropButton, montageButton,
-            text("Animation du compte à rebours",14f),animation,flash,
-            text("Le flash augmente temporairement la luminosité de l’écran avant le déclenchement.",13f))
-        val scroll = ScrollView(this).apply { addView(fields) }
-        val dialog = AlertDialog.Builder(this).setTitle("Paramètres invités")
-            .setView(scroll).setPositiveButton("Enregistrer",null).setNegativeButton("Annuler",null)
-            .setNeutralButton("Modifier le PIN") { _, _ -> configurePin(initial = false) }.create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val invalid = (classic + fast).firstOrNull { (it.text.toString().toIntOrNull() ?: -1) !in 0..30 }
-                if (invalid != null) { invalid.error = "0 à 30 secondes"; invalid.requestFocus() }
-                else if ((reviewClassic.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewClassic.error = "0 à 10 secondes"; reviewClassic.requestFocus() }
-                else if ((reviewFast.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewFast.error = "0 à 10 secondes"; reviewFast.requestFocus() }
-                else if (guestSettings.save(title.text.toString(),subtitle.text.toString(),
-                        classic.map { it.text.toString().toInt() }, fast.map { it.text.toString().toInt() },
-                        CountdownAnimation.values()[animation.selectedItemPosition],flash.isChecked,reviewClassic.text.toString().toInt(),reviewFast.text.toString().toInt())) {
-                    guest.welcome(guestSettings.title,guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); dialog.dismiss()
-                } else title.error = "Enregistrement impossible"
-            }
+        val fields = adminUi.column(16)
+        fields.addView(adminUi.header("Prise de vue et accueil", "Réglez le rythme de chaque mode et les textes affichés aux invités."))
+        val welcome=adminUi.card("Accueil", "Le fond se règle dans Fonds interface.")
+        adminUi.add(welcome,adminUi.label("Titre")); adminUi.add(welcome,title)
+        adminUi.add(welcome,adminUi.label("Sous-titre facultatif")); adminUi.add(welcome,subtitle)
+        adminUi.add(fields,welcome,16)
+        fun modeCard(name:String,delays:List<EditText>,review:EditText)=adminUi.card(name,"Décompte avant chaque photo · 0 à 30 secondes").apply {
+            adminUi.add(this,delayRow(delays)); adminUi.add(this,adminUi.label("Aperçu intermédiaire · 0 à 10 secondes")); adminUi.add(this,review)
         }
-        dialog.show()
+        adminUi.add(fields,modeCard("Mode classique",classic,reviewClassic),12)
+        adminUi.add(fields,modeCard("Mode rafale",fast,reviewFast),12)
+        val effects=adminUi.card("Effets visuels", "Un décompte à zéro ne contourne jamais les sécurités du Canon.")
+        adminUi.add(effects,adminUi.label("Animation du compte à rebours")); adminUi.add(effects,animation); adminUi.add(effects,flash)
+        adminUi.add(fields,effects,12)
+        val page=adminUi.column(8); page.addView(adminUi.scroll(fields),LinearLayout.LayoutParams(-1,0,1f))
+        fun signature()=listOf(title.text.toString(),subtitle.text.toString(),animation.selectedItemPosition,flash.isChecked,reviewClassic.text.toString(),reviewFast.text.toString()) + (classic+fast).map{it.text.toString()}
+        var savedSignature=signature()
+        val actions=adminUi.row()
+        val feedback=adminUi.label("Les réglages sont appliqués après enregistrement.",13f,adminUi.muted)
+        page.addView(feedback,LinearLayout.LayoutParams(-1,-2).apply {setMargins(dp(8),dp(8),dp(8),dp(8))})
+        adminUi.pair(actions,adminUi.button("Réinitialiser le brouillon") { showSettings() },adminUi.button("Enregistrer",true) {
+            val invalid=(classic+fast).firstOrNull { (it.text.toString().toIntOrNull() ?: -1) !in 0..30 }
+            if(invalid!=null) { invalid.error="0 à 30 secondes"; invalid.requestFocus(); feedback.text="Vérifiez les délais." }
+            else if((reviewClassic.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewClassic.error="0 à 10 secondes"; reviewClassic.requestFocus(); feedback.text="Vérifiez la durée d’aperçu." }
+            else if((reviewFast.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewFast.error="0 à 10 secondes"; reviewFast.requestFocus(); feedback.text="Vérifiez la durée d’aperçu." }
+            else if(guestSettings.save(title.text.toString(),subtitle.text.toString(),classic.map{it.text.toString().toInt()},fast.map{it.text.toString().toInt()},CountdownAnimation.values()[animation.selectedItemPosition],flash.isChecked,reviewClassic.text.toString().toInt(),reviewFast.text.toString().toInt())) {
+                guest.welcome(guestSettings.title,guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); feedback.text="Réglages enregistrés."; savedSignature=signature()
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(title.windowToken,0)
+            } else feedback.text="Enregistrement impossible."
+        }); page.addView(actions)
+        showAdminPage("settings",page); settingsDraftDirty={ signature()!=savedSignature }
     }
     private fun showMontageModes() {
         if (!adminMode || sequence.active || montageEditor != null) return
-        AlertDialog.Builder(this).setTitle("Personnaliser les planches")
-            .setItems(arrayOf("Mode classique", "Mode rafale")) { _, index ->
-                val mode = if(index == 0) GuestMode.CLASSIC else GuestMode.FAST
-                val template = MontageSettings(this).load(mode,guestSettings.title,guestSettings.subtitle)
-                val editor = MontageEditor(this,mode,template,launchPicker = {
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE); type = "image/*"
-                    }, 320)
-                },closed = { montageEditor = null })
-                montageEditor = editor
-                editor.show()
-            }.setNegativeButton("Fermer",null).show()
+        val body=adminUi.column(16)
+        body.addView(adminUi.header("Modèles de planche", "Personnalisez le JPEG final pour chaque mode, indépendamment des fonds de l’interface."))
+        GuestMode.values().forEach { mode ->
+            val name=if(mode==GuestMode.CLASSIC) "Mode classique" else "Mode rafale"
+            val t=MontageSettings(this).load(mode,guestSettings.title,guestSettings.subtitle)
+            val card=adminUi.card(name,"${t.layout.label} · ${t.layout.width} × ${t.layout.height} px")
+            adminUi.add(card,adminUi.label("Fond image : ${if(t.background!=null) "importé" else "aucun"}  ·  Cadre PNG : ${if(t.overlay!=null) "importé" else "aucun"}",13f,adminUi.muted))
+            adminUi.add(card,adminUi.button("Modifier la planche",true) { openMontageEditor(mode) })
+            adminUi.add(body,card,16)
+        }
+        showAdminPage("montages",adminUi.scroll(body))
+    }
+    private fun openMontageEditor(mode:GuestMode) {
+        if(!adminMode || sequence.active || montageEditor!=null) return
+        val template=MontageSettings(this).load(mode,guestSettings.title,guestSettings.subtitle)
+        val editor=MontageEditor(this,mode,template,launchPicker={ overlay ->
+            val request=if(overlay) 321 else 320
+            try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/*"; addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) },request) }
+            catch(_:android.content.ActivityNotFoundException) { startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/*"; addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) },request) }
+        },closed={ montageEditor=null },back={ showMontageModes() })
+        montageEditor=editor
+        showAdminPage("montages",editor.build())
     }
     private fun loadBackdrops() {
         PhotoStore.io.execute {
@@ -735,29 +805,28 @@ class MainActivity : Activity() {
             }
         }
         pageSelect.onItemSelectedListener = listener; styleSelect.onItemSelectedListener = listener
-        val fields = dialogFields(text("Écran",14f),pageSelect,text("Fond",14f),styleSelect)
-        fields.addView(preview,LinearLayout.LayoutParams(-1,dp(210)).apply { topMargin=dp(8) })
-        fields.addView(description)
-        val dialog = AlertDialog.Builder(this).setTitle("Fonds de l’interface")
-            .setView(ScrollView(this).apply { addView(fields) })
-            .setPositiveButton("Appliquer",null).setNegativeButton("Fermer",null)
-            .setNeutralButton("Importer et appliquer",null).create()
-        dialog.setOnShowListener {
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                val page = selectedPage(); val style = selectedStyle()
-                if (style==BackdropStyle.CUSTOM && backdropBitmaps[page]==null) { description.text="Importez d’abord une image."; return@setOnClickListener }
-                if (guestSettings.saveBackdrop(page,style)) { applyBackdrops(); description.text="Fond appliqué à ${page.label}." }
-                else description.text="Enregistrement impossible."
-            }
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                val page = selectedPage()
-                try {
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/*" }, 310+page.ordinal)
-                    dialog.dismiss()
-                } catch (e: Exception) { description.text="Sélecteur d’images inaccessible." }
-            }
-        }
-        dialog.show(); refresh()
+        val body=adminUi.column(16)
+        body.addView(adminUi.header("Fonds de l’interface", "Ces images décorent uniquement les écrans de la borne, pas les JPEG finaux."))
+        val controls=adminUi.card("Écran et style")
+        adminUi.add(controls,adminUi.label("Écran")); adminUi.add(controls,pageSelect)
+        adminUi.add(controls,adminUi.label("Fond")); adminUi.add(controls,styleSelect)
+        adminUi.add(controls,adminUi.button("Importer une image personnelle") {
+            val page=selectedPage()
+            try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/*"; addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) },310+page.ordinal) }
+            catch(e:Exception) { description.text="Sélecteur inaccessible : ${e.message}" }
+        })
+        adminUi.add(body,controls,16)
+        val visual=adminUi.card("Aperçu de l’écran")
+        visual.addView(preview,LinearLayout.LayoutParams(-1,dp(250)).apply { topMargin=dp(12) }); adminUi.add(visual,description)
+        adminUi.add(body,visual,12)
+        val page=adminUi.column(8); page.addView(adminUi.scroll(body),LinearLayout.LayoutParams(-1,0,1f))
+        adminUi.add(page,adminUi.button("Appliquer le fond sélectionné",true) {
+            val target=selectedPage(); val style=selectedStyle()
+            if(style==BackdropStyle.CUSTOM && backdropBitmaps[target]==null) description.text="Importez d’abord une image."
+            else if(guestSettings.saveBackdrop(target,style)) { applyBackdrops(); description.text="Fond appliqué à ${target.label}." }
+            else description.text="Enregistrement impossible."
+        })
+        showAdminPage("backgrounds",page); refresh()
     }
     private fun importBackdrop(page: BackdropPage, uri: android.net.Uri) {
         if (!adminMode || backdropBusy) return
@@ -775,7 +844,7 @@ class MainActivity : Activity() {
                     if(guestSettings.saveBackdrop(page,BackdropStyle.CUSTOM)) { applyBackdrops(); Toast.makeText(this,"Fond importé",Toast.LENGTH_SHORT).show() }
                     else Toast.makeText(this,"Fond importé, réglage non enregistré",Toast.LENGTH_LONG).show()
                 } else Toast.makeText(this,"Import impossible : ${result.exceptionOrNull()?.message}",Toast.LENGTH_LONG).show()
-                if(adminMode && !isFinishing) showBackdropSettings(page)
+                if(adminMode && !isFinishing && adminPage=="backgrounds") showBackdropSettings(page)
             }
         }
     }
@@ -810,70 +879,91 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun showGallery() {
-        PhotoStore.io.execute {
-            val files = store.files()
+    private fun showGallery() = showGalleryPage(false,0)
+    private fun showMontages() = showGalleryPage(true,0)
+    private fun showGalleryPage(isMontage:Boolean, requestedPage:Int) {
+        if(!adminMode || sequence.active) return
+        val body=adminUi.column(12)
+        body.addView(adminUi.header("Galerie locale", "Consultez et exportez les JPEG sans recompression."))
+        val tabs=adminUi.row()
+        adminUi.pair(tabs,adminUi.button("Photos originales",!isMontage) { showGallery() },adminUi.button("Planches finales",isMontage) { showMontages() })
+        adminUi.add(body,tabs,12)
+        val info=adminUi.label("Chargement…",14f,adminUi.muted); adminUi.add(body,info)
+        val grid=adminUi.column(); body.addView(adminUi.scroll(grid),LinearLayout.LayoutParams(-1,0,1f))
+        val footer=adminUi.row(); body.addView(footer)
+        showAdminPage("gallery",body); val token=adminRequest
+        galleryIo.execute {
+            val files=if(isMontage) MontageStore(this).files() else store.files()
+            val perPage=9; val pages=maxOf(1,(files.size+perPage-1)/perPage); val page=requestedPage.coerceIn(0,pages-1)
+            val chosen=files.drop(page*perPage).take(perPage)
             onUi {
-                if (!adminMode) return@onUi
-                if (files.isEmpty()) {
-                    AlertDialog.Builder(this).setTitle("Galerie locale").setMessage("Aucun JPEG sauvegardé.")
-                        .setNeutralButton("Planches") { _, _ -> showMontages() }.setPositiveButton("Fermer",null).show()
-                } else {
-                    val names = files.map { "${displayName(it)} — ${it.length()} octets — ${clock.format(Date(it.lastModified()))}" }.toTypedArray()
-                    AlertDialog.Builder(this).setTitle("Galerie locale : ${files.size} JPEG")
-                        .setItems(names) { _, i -> showStoredPhoto(files[i]) }
-                        .setNeutralButton("Planches") { _, _ -> showMontages() }.setNegativeButton("Fermer",null).show()
+                if(!adminMode || adminRequest!=token) return@onUi
+                info.text="${files.size} ${if(isMontage) "planches" else "photos"} · Page ${page+1}/$pages"
+                if(chosen.isEmpty()) adminUi.add(grid,adminUi.card("Aucun fichier", "Les prochaines séances apparaîtront ici."))
+                val columns=if(resources.configuration.screenWidthDp>=900) 3 else 2
+                chosen.chunked(columns).forEach { group ->
+                    val row=adminUi.row(); row.gravity=Gravity.TOP
+                    group.forEach { file ->
+                        val card=adminUi.column(8).apply { background=adminUi.rounded(adminUi.surface) }
+                        val thumb=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(0xff111820.toInt()); contentDescription="Aperçu de ${displayName(file)}" }
+                        card.addView(thumb,LinearLayout.LayoutParams(-1,dp(120)))
+                        adminUi.add(card,adminUi.label(if(isMontage) "Planche · ${clock.format(Date(file.lastModified()))}" else displayName(file),13f,adminUi.ink,true))
+                        adminUi.add(card,adminUi.button("Voir / exporter") { showStoredPhoto(file,isMontage,page) })
+                        card.setOnClickListener { showStoredPhoto(file,isMontage,page) }
+                        row.addView(card,LinearLayout.LayoutParams(0,-2,1f).apply{setMargins(dp(4),dp(4),dp(4),dp(4))})
+                        galleryIo.execute {
+                            val bitmap=runCatching {
+                                store.preview(file)?.let { original ->
+                                    val ratio=minOf(1f,360f/maxOf(original.width,original.height))
+                                    val small=Bitmap.createScaledBitmap(original,(original.width*ratio).toInt().coerceAtLeast(1),(original.height*ratio).toInt().coerceAtLeast(1),true)
+                                    if(small!==original) original.recycle()
+                                    small
+                                }
+                            }.getOrNull()
+                            runOnUiThread { if(alive && adminMode && adminRequest==token) thumb.setImageBitmap(bitmap) else bitmap?.recycle() }
+                        }
+                    }
+                    repeat(columns-group.size) { row.addView(View(this),LinearLayout.LayoutParams(0,1,1f)) }
+                    grid.addView(row)
                 }
+                adminUi.pair(footer,adminUi.button("Précédent") { showGalleryPage(isMontage,page-1) }.apply { isEnabled=page>0 },adminUi.button("Suivant") { showGalleryPage(isMontage,page+1) }.apply { isEnabled=page+1<pages })
             }
         }
     }
-    private fun showMontages() {
-        PhotoStore.io.execute {
-            val files = MontageStore(this).files()
-            onUi {
-                if (!adminMode) return@onUi
-                val builder = AlertDialog.Builder(this).setTitle("Planches locales : ${files.size}")
-                    .setNeutralButton("Originaux") { _, _ -> showGallery() }.setNegativeButton("Fermer",null)
-                if (files.isEmpty()) builder.setMessage("Aucune planche enregistrée.")
-                else builder.setItems(files.map { "${clock.format(Date(it.lastModified()))} · ${it.name}" }.toTypedArray()) { _, i -> showStoredPhoto(files[i], true) }
-                builder.show()
-            }
-        }
-    }
-    private fun showStoredPhoto(file: File, isMontage: Boolean = false) {
-        PhotoStore.io.execute {
-            val bitmap = try { store.preview(file) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
-            onUi {
-                if (!adminMode) return@onUi
-                val view = ImageView(this).apply {
-                    setImageBitmap(bitmap); adjustViewBounds = true; scaleType = ImageView.ScaleType.FIT_CENTER
-                    setBackgroundColor(Color.BLACK); maxHeight = dp(320)
-                }
-                AlertDialog.Builder(this).setTitle(displayName(file)).setView(view)
-                    .setMessage(if (bitmap == null) "Aperçu indisponible — original conservé." else "${file.length()} octets · ${if (isMontage) "Planche JPEG" else "JPEG original"}")
-                    .setPositiveButton("Exporter le JPEG") { _, _ ->
-                        exportFile = file
-                        try {
-                            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                                addCategory(Intent.CATEGORY_OPENABLE); type = "image/jpeg"; putExtra(Intent.EXTRA_TITLE, file.name)
-                            }, 301)
-                        } catch (e: Exception) { exportFile = null; append("Export impossible : ${e.message}") }
-                    }.setNeutralButton("Galerie") { _, _ -> if (isMontage) showMontages() else showGallery() }.setNegativeButton("Fermer",null).show()
+    private fun showStoredPhoto(file:File,isMontage:Boolean=false,page:Int=0) {
+        val body=adminUi.column(12)
+        body.addView(adminUi.header(if(isMontage) "Planche finale" else displayName(file),"${file.length()} octets · JPEG enregistré"))
+        val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK); contentDescription="Aperçu JPEG" }
+        body.addView(image,LinearLayout.LayoutParams(-1,0,1f).apply {topMargin=dp(12);bottomMargin=dp(12)})
+        val actions=adminUi.row()
+        adminUi.pair(actions,adminUi.button("Retour galerie") { showGalleryPage(isMontage,page) },adminUi.button("Exporter le JPEG",true) {
+            exportFile=file
+            try { startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/jpeg"; putExtra(Intent.EXTRA_TITLE,file.name) },301) }
+            catch(e:Exception) { exportFile=null; append("Export impossible : ${e.message}"); Toast.makeText(this,"Export impossible",Toast.LENGTH_LONG).show() }
+        });body.addView(actions)
+        showAdminPage("gallery",body); val token=adminRequest
+        galleryIo.execute {
+            val bitmap=runCatching { store.preview(file) }.getOrNull()
+            runOnUiThread {
+                if(alive && adminMode && adminRequest==token) {
+                    image.setImageBitmap(bitmap)
+                    if(bitmap==null) Toast.makeText(this,"Aperçu indisponible — original conservé",Toast.LENGTH_LONG).show()
+                } else bitmap?.recycle()
             }
         }
     }
     @Deprecated("Uses Android's document picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
-        if (requestCode == 320) {
-            montageEditor?.picked(if(resultCode==RESULT_OK) data?.data else null)
+        if (requestCode == 320 || requestCode == 321) {
+            montageEditor?.picked(requestCode==321,if(resultCode==RESULT_OK) data?.data else null)
             return
         }
         if (requestCode in 310..312) {
             val page=BackdropPage.values()[requestCode-310]
             val uri=data?.data
             if(resultCode==RESULT_OK && uri!=null) importBackdrop(page,uri)
-            else if(adminMode) showBackdropSettings(page)
+            else if(adminMode && adminPage=="backgrounds") showBackdropSettings(page)
             return
         }
         if (requestCode != 301) return
@@ -908,6 +998,7 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() {
         alive=false
+        galleryIo.shutdownNow()
         montageEditor?.dismiss()
         sessionHandler.removeCallbacks(sessionTicker)
         sessionHandler.removeCallbacks(guestTimeout)

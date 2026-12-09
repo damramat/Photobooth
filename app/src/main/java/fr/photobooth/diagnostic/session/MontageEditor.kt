@@ -2,6 +2,12 @@ package fr.photobooth.diagnostic.session
 
 import android.app.Activity
 import android.app.AlertDialog
+import fr.photobooth.diagnostic.admin.AdminUi
+import android.os.Handler
+import android.os.Looper
+import android.text.TextWatcher
+import android.text.Editable
+import android.widget.AdapterView
 import android.net.Uri
 import android.text.InputFilter
 import android.text.InputType
@@ -19,13 +25,18 @@ import android.widget.TextView
 import fr.photobooth.diagnostic.guest.GuestMode
 import fr.photobooth.diagnostic.storage.PhotoStore
 
-/** An explicit preview button renders the current unsaved draft using the production renderer. */
+/** Embedded admin editor; debounced previews use the production renderer. */
 internal class MontageEditor(private val activity: Activity, private val mode: GuestMode,
-    initial: MontageTemplate, private val launchPicker: () -> Unit, private val closed: () -> Unit) {
+    private val initial: MontageTemplate, private val launchPicker: (Boolean) -> Unit, private val closed: () -> Unit, private val back: () -> Unit) {
     private val settings=MontageSettings(activity)
-    private var dialog: AlertDialog?=null
+    private val ui=AdminUi(activity)
+    private var opened=true
     private var busy=false
-    private var pickingOverlay=false
+    private var pendingPick:Boolean?=null
+    private val handler=Handler(Looper.getMainLooper())
+    private val refreshTask=Runnable { updatePreview() }
+    private var refreshPending=false
+    private lateinit var saveButton:Button
     private var background=initial.background
     private var overlay=initial.overlay
     private val drafts=mutableSetOf<String>()
@@ -45,14 +56,15 @@ internal class MontageEditor(private val activity: Activity, private val mode: G
     private val status=label("")
     private val bgLabel=label("")
     private val overlayLabel=label("")
-    private val bgImport=button("Importer un fond") { pick(false) }
-    private val overlayImport=button("Importer un cadre PNG") { pick(true) }
-    private val bgRemove=button("Retirer") { background=null; assetsChanged() }
-    private val overlayRemove=button("Retirer") { overlay=null; assetsChanged() }
+    private val importFeedback=label("")
+    private val bgImport=button("Importer un fond de planche") { pick(false) }
+    private val overlayImport=button("Importer un cadre PNG transparent") { pick(true) }
+    private val bgRemove=button("Retirer le fond") { background=null; assetsChanged(); schedulePreview() }
+    private val overlayRemove=button("Retirer le cadre") { overlay=null; assetsChanged(); schedulePreview() }
     private val renderButton=button("Actualiser l’aperçu") { updatePreview() }
     private fun dp(n:Int)=(n*activity.resources.displayMetrics.density+.5f).toInt()
-    private fun label(s:String)=TextView(activity).apply { text=s; textSize=14f; setPadding(0,dp(8),0,dp(2)) }
-    private fun button(s:String,action:()->Unit)=Button(activity).apply { text=s; isAllCaps=false; setOnClickListener{action()} }
+    private fun label(s:String)=ui.label(s,14f,ui.muted).apply { setPadding(0,dp(8),0,dp(2)) }
+    private fun button(s:String,action:()->Unit)=ui.button(s,action=action)
     private fun field(s:String,max:Int,number:Boolean=false)=EditText(activity).apply {
         setSingleLine(true); inputType=if(number) InputType.TYPE_CLASS_NUMBER else InputType.TYPE_CLASS_TEXT
         filters=arrayOf(InputFilter.LengthFilter(max)); setText(s)
@@ -74,44 +86,85 @@ internal class MontageEditor(private val activity: Activity, private val mode: G
             AlertDialog.Builder(activity).setTitle(caption).setItems(names.mapIndexed { i,name -> "$name · ${values[i]}" }.toTypedArray()) { _,i -> input.setText(values[i]) }.show()
         })
     }
-    fun show() {
+    fun build():View {
         val fields=column().apply {
-            addView(label("Disposition et format 10 × 15 cm")); addView(layout)
-            addView(label("Titre de la planche (facultatif)")); addView(title)
-            addView(label("Sous-titre (facultatif)")); addView(subtitle)
-            addView(label("Police du titre")); addView(font)
-            addView(row(colorField("Fond #RRGGBB",paper),colorField("Texte #RRGGBB",ink)))
-            addView(row(labeled("Marge 0–120 px",margin),labeled("Espacement 0–100 px",gap),labeled("Titre 24–100 px",size)))
-            addView(crop)
-            addView(bgLabel); addView(row(bgImport,bgRemove))
-            addView(overlayLabel); addView(row(overlayImport,overlayRemove))
-            addView(label("Le cadre PNG est superposé à toute la planche. Utilisez un PNG transparent du même format que le modèle."))
+            val composition=ui.card("Composition", "Format photo 10 × 15 cm")
+            ui.add(composition,layout); ui.add(composition,crop)
+            ui.add(composition,labeled("Marge extérieure · 0–120 px",margin))
+            ui.add(composition,labeled("Espacement · 0–100 px",gap))
+            val images=ui.card("Images du JPEG final", "Ces ressources sont intégrées à la planche, y compris au fichier exporté.")
+            ui.add(images,bgLabel); ui.add(images,bgImport); ui.add(images,bgRemove)
+            ui.add(images,label("Le fond est derrière les photos et le texte."))
+            ui.add(images,overlayLabel); ui.add(images,overlayImport); ui.add(images,overlayRemove)
+            ui.add(images,label("Le cadre est au-dessus des photos. Les zones transparentes laissent apparaître les images. Privilégiez un PNG au ratio de la planche.")); ui.add(images,importFeedback)
+            val typography=ui.card("Textes et couleurs")
+            ui.add(typography,label("Titre de la planche (facultatif)")); ui.add(typography,title)
+            ui.add(typography,label("Sous-titre (facultatif)")); ui.add(typography,subtitle)
+            ui.add(typography,label("Police du titre")); ui.add(typography,font)
+            ui.add(typography,labeled("Taille du titre · 24–100 px",size))
+            ui.add(typography,colorField("Couleur de fond",paper)); ui.add(typography,colorField("Couleur du texte",ink))
+            val sections=listOf(composition,images,typography)
+            val tabs=ui.row()
+            val buttons=mutableListOf<Button>()
+            fun choose(index:Int) {
+                sections.forEachIndexed { i,v -> v.visibility=if(i==index) View.VISIBLE else View.GONE }
+                buttons.forEachIndexed { i,b ->
+                    b.backgroundTintList=android.content.res.ColorStateList.valueOf(if(i==index) ui.accent else ui.raised)
+                    b.setTextColor(if(i==index) ui.bg else ui.ink)
+                }
+            }
+            listOf("Composition","Images","Textes").forEachIndexed { i,name -> buttons.add(button(name) { choose(i) }) }
+            ui.pair(tabs,*buttons.toTypedArray()); ui.add(this,tabs,0)
+            sections.forEach { ui.add(this,it,12) }; choose(0)
         }
-        val visual=column().apply {
-            addView(preview,LinearLayout.LayoutParams(-1,dp(260))); addView(realPhotos); addView(renderButton); addView(status)
-            addView(label("Les zones numérotées simulent des photos paysage. Les 3 dernières photos peuvent provenir de séances différentes."))
+        val visual=ui.card("Aperçu de la planche", "Les modifications sont visibles avant enregistrement.").apply {
+            addView(preview,LinearLayout.LayoutParams(-1,0,1f).apply{topMargin=dp(12)})
+            ui.add(this,realPhotos); ui.add(this,renderButton); ui.add(this,status)
         }
-        val body=LinearLayout(activity).apply {
-            orientation=if(activity.resources.configuration.screenWidthDp>=760) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
-            if(orientation==LinearLayout.HORIZONTAL) { val scroll=ScrollView(activity).apply { addView(fields) }; addView(scroll,LinearLayout.LayoutParams(0,dp(440),1f)); addView(visual,LinearLayout.LayoutParams(0,-2,1f)) }
-            else { val all=column().apply { addView(visual); addView(fields) }; addView(ScrollView(activity).apply { addView(all) },LinearLayout.LayoutParams(-1,dp(480))) }
+        val page=ui.column(8)
+        page.addView(ui.header("Planche · ${if(mode==GuestMode.CLASSIC) "Classique" else "Rafale"}","Modèle du JPEG final · brouillon non appliqué"))
+        val wide=activity.resources.configuration.screenWidthDp>=900
+        if(wide) {
+            val body=ui.row().apply {
+                gravity=Gravity.TOP
+                addView(ui.scroll(fields),LinearLayout.LayoutParams(0,-1,1f))
+                addView(visual,LinearLayout.LayoutParams(0,-1,1.15f).apply{leftMargin=dp(8)})
+            }
+            page.addView(body,LinearLayout.LayoutParams(-1,0,1f))
+        } else {
+            val all=column().apply { addView(visual,LinearLayout.LayoutParams(-1,dp(340))); addView(fields) }
+            page.addView(ui.scroll(all),LinearLayout.LayoutParams(-1,0,1f))
         }
-        val d=AlertDialog.Builder(activity).setTitle("Planche · ${if(mode==GuestMode.CLASSIC) "Classique" else "Rafale"}")
-            .setView(body).setPositiveButton("Enregistrer",null).setNegativeButton("Annuler",null).create()
-        dialog=d
-        d.setOnDismissListener {
-            dialog=null; preview.setImageDrawable(null)
-            val keep=if(saved) setOfNotNull(background,overlay) else emptySet()
-            drafts.filter{it !in keep}.forEach{ settings.deleteDraft(it) }; drafts.clear(); closed()
+        saveButton=ui.button("Enregistrer le modèle",true) {
+            if(!busy && pendingPick==null) {
+                val t=read()
+                if(t==null) status.text="Vérifiez les couleurs, marges et tailles dans les onglets Composition et Textes."
+                else {
+                    if(settings.save(mode,t)) { saved=true; dismiss(); back() }
+                    else status.text="Enregistrement impossible."
+                }
+            }
         }
-        d.show()
-        d.window?.setLayout(minOf((activity.resources.displayMetrics.widthPixels * .93f).toInt(),dp(1100)), -2)
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            if(busy) return@setOnClickListener
-            val t=read() ?: return@setOnClickListener
-            if(settings.save(mode,t)) { saved=true; d.dismiss() } else status.text="Enregistrement impossible."
+        val actions=ui.row(); ui.pair(actions,button("Annuler / retour") { requestClose(back) },saveButton); page.addView(actions)
+        val watcher=object:TextWatcher {
+            override fun beforeTextChanged(s:CharSequence?,start:Int,count:Int,after:Int)=Unit
+            override fun onTextChanged(s:CharSequence?,start:Int,before:Int,count:Int)=Unit
+            override fun afterTextChanged(s:Editable?) { schedulePreview() }
         }
-        assetsChanged(); updatePreview()
+        listOf(title,subtitle,paper,ink,margin,gap,size).forEach { it.addTextChangedListener(watcher) }
+        val listener=object:AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent:AdapterView<*>?)=Unit
+            override fun onItemSelected(parent:AdapterView<*>?,view:View?,position:Int,id:Long) { schedulePreview() }
+        }
+        layout.onItemSelectedListener=listener; font.onItemSelectedListener=listener
+        crop.setOnCheckedChangeListener { _,_->schedulePreview() }; realPhotos.setOnCheckedChangeListener { _,_->schedulePreview() }
+        assetsChanged(); schedulePreview()
+        return page
+    }
+    private fun schedulePreview() {
+        if(!opened) return
+        handler.removeCallbacks(refreshTask)
+        if(busy || pendingPick!=null) refreshPending=true else handler.postDelayed(refreshTask,350)
     }
     private fun read(): MontageTemplate? {
         fun value(v:EditText)=v.text.toString().trim()
@@ -126,15 +179,16 @@ internal class MontageEditor(private val activity: Activity, private val mode: G
     private fun assetsChanged() {
         bgLabel.text=if(background==null) "Image de fond : aucune" else "Image de fond : importée"
         overlayLabel.text=if(overlay==null) "Cadre : aucun" else "Cadre : importé"
-        status.text="Actualisez l’aperçu pour afficher les modifications."
+        status.text="Aperçu à actualiser."
     }
     private fun setBusy(value:Boolean) {
         busy=value; listOf(bgImport,overlayImport,bgRemove,overlayRemove,renderButton).forEach{it.isEnabled=!value}
-        dialog?.getButton(AlertDialog.BUTTON_POSITIVE)?.isEnabled=!value
+        if(::saveButton.isInitialized) saveButton.isEnabled=!value && pendingPick==null
     }
     private fun updatePreview() {
-        if(busy) return
-        val t=read() ?: return
+        if(!opened || busy || pendingPick!=null) return
+        handler.removeCallbacks(refreshTask); refreshPending=false
+        val t=read() ?: run { status.text="Brouillon incomplet : vérifiez les champs."; return }
         val usePhotos=realPhotos.isChecked
         setBusy(true); status.text="Génération de l’aperçu…"
         PhotoStore.io.execute {
@@ -151,34 +205,58 @@ internal class MontageEditor(private val activity: Activity, private val mode: G
             }
             activity.runOnUiThread {
                 val bitmap=result.getOrNull()
-                if(dialog?.isShowing!=true) { bitmap?.recycle(); return@runOnUiThread }
+                if(!opened) { bitmap?.recycle(); return@runOnUiThread }
                 if(bitmap!=null) { preview.setImageBitmap(bitmap); status.text="${t.layout.width} × ${t.layout.height} px · aperçu du brouillon" }
                 else status.text="Aperçu impossible : ${result.exceptionOrNull()?.message}"
                 setBusy(false)
+                if(refreshPending) schedulePreview()
             }
         }
     }
     private fun pick(isOverlay:Boolean) {
-        if(busy) return
-        pickingOverlay=isOverlay
-        try { launchPicker() } catch(e:Exception) { status.text="Sélecteur inaccessible : ${e.message}" }
+        if(!opened || busy || pendingPick!=null) return
+        handler.removeCallbacks(refreshTask)
+        pendingPick=isOverlay
+        setBusy(true); status.text=if(isOverlay) "Sélection d’un cadre PNG…" else "Sélection d’un fond de planche…"; importFeedback.text=status.text
+        try { launchPicker(isOverlay) } catch(e:Exception) { pendingPick=null; setBusy(false); status.text="Sélecteur inaccessible : ${e.message}"; importFeedback.text=status.text }
     }
-    fun picked(uri:Uri?) {
-        if(uri==null || dialog?.isShowing!=true || busy) return
-        val target=pickingOverlay
-        setBusy(true); status.text="Import de l’image…"
+    fun picked(target:Boolean,uri:Uri?) {
+        if(!opened || pendingPick!=target) return
+        pendingPick=null
+        if(uri==null) { setBusy(false); status.text="Import annulé."; importFeedback.text=status.text; if(refreshPending) schedulePreview(); return }
+        setBusy(true); status.text="Import de l’image…"; importFeedback.text=status.text
         PhotoStore.io.execute {
             val result=runCatching { settings.importAsset(uri) }
             activity.runOnUiThread {
                 val name=result.getOrNull()
-                if(dialog?.isShowing!=true) { name?.let{settings.deleteDraft(it)}; return@runOnUiThread }
+                if(!opened) { name?.let{settings.deleteDraft(it)}; return@runOnUiThread }
                 setBusy(false)
-                if(name==null) { status.text="Import impossible : ${result.exceptionOrNull()?.message}"; return@runOnUiThread }
+                if(name==null) {
+                    val message="Import impossible : ${result.exceptionOrNull()?.message ?: "image illisible"}"
+                    status.text=message; importFeedback.text=message; android.widget.Toast.makeText(activity,message,android.widget.Toast.LENGTH_LONG).show()
+                    return@runOnUiThread
+                }
                 drafts.add(name)
                 if(target) overlay=name else background=name
+                importFeedback.text=if(target) "Cadre importé dans le brouillon. Enregistrez le modèle pour le conserver." else "Fond importé dans le brouillon. Enregistrez le modèle pour le conserver."
                 assetsChanged(); updatePreview()
             }
         }
     }
-    fun dismiss() { dialog?.dismiss() }
+    fun requestClose(action:()->Unit) {
+        if(pendingPick!=null) return
+        if(read()==initial && drafts.isEmpty()) { dismiss(); action(); return }
+        AlertDialog.Builder(activity).setTitle("Quitter le modèle ?").setMessage("Les modifications non enregistrées seront perdues.")
+            .setNegativeButton("Continuer l’édition",null).setPositiveButton("Abandonner") { _,_->dismiss(); action() }.show()
+    }
+    fun dismiss() {
+        if(!opened) return
+        opened=false; handler.removeCallbacks(refreshTask)
+        preview.setImageDrawable(null)
+        val keep=if(saved) setOfNotNull(background,overlay) else emptySet()
+        // Serialize cleanup with preview and import tasks, never delete an asset being decoded.
+        val remove=drafts.filter{it !in keep}; drafts.clear()
+        PhotoStore.io.execute { remove.forEach { settings.deleteDraft(it) } }
+        closed()
+    }
 }
