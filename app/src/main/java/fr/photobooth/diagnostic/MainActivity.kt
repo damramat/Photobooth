@@ -11,6 +11,14 @@ import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.text.InputFilter
+import android.text.TextWatcher
+import android.text.Editable
+import android.text.method.DigitsKeyListener
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.ColorDrawable
+import android.view.inputmethod.InputMethodManager
+import android.widget.CheckBox
 import android.text.InputType
 import android.view.WindowInsetsController
 import android.widget.EditText
@@ -77,6 +85,7 @@ class MainActivity : Activity() {
     private lateinit var adminRoot: LinearLayout
     private lateinit var shell: FrameLayout
     private var adminMode = false
+    private var originalBrightness: Float? = null
     private var guestNeedsLive = false
     private lateinit var returnToGuests: Button
     private lateinit var settingsButton: Button
@@ -197,7 +206,7 @@ class MainActivity : Activity() {
         sessionStop.setOnClickListener { sequence.stop() }
         updateControls()
         sessionHandler.post(sessionTicker)
-        append("Photobooth 0.6 · ES PTP Camera 1.0.3 · invités + administration")
+        append("Photobooth 0.6.1 · ES PTP Camera 1.0.3 · invités + administration")
         engine.start()
         applyWindowMode()
         // First installation has no default PIN. Owner must set one before guest captures.
@@ -250,7 +259,7 @@ class MainActivity : Activity() {
             insets
         }
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(text("PHOTOBOOTH V0.6 — Administration",18f), LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(text("PHOTOBOOTH V0.6.1 — Administration",18f), LinearLayout.LayoutParams(0,-2,1f))
         returnToGuests = Button(this).apply { text = "Mode invités"; isAllCaps = false; setOnClickListener { if (!sequence.active) leaveAdmin() } }
         settingsButton = Button(this).apply { text = "Paramètres"; isAllCaps = false; setOnClickListener { if (!sequence.active) showSettings() } }
         header.addView(settingsButton); header.addView(returnToGuests); root.addView(header)
@@ -303,13 +312,14 @@ class MainActivity : Activity() {
         historyScroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(9,15,28)); addView(history) }
         root.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.6 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.6.1 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
         adminRoot = root
-        guest = GuestScreen(this, start = { mode -> startGuestSession(mode) }, stop = { sequence.stop() },
-            admin = { requestAdmin() }, home = { showGuestHome() })
+        guest = GuestScreen(this, start = { mode -> startGuestSession(mode) }, stop = { sequence.stop(allowResume = true) },
+            admin = { requestAdmin() }, home = { showGuestHome() }, resume = { resumeGuestSession() },
+            flashReady = { id, index -> sequence.flashReady(id,index) }, flashBrightness = { setFlashBrightness(it) })
         guest.welcome(guestSettings.title, guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation)
         shell = FrameLayout(this).apply {
             addView(adminRoot, FrameLayout.LayoutParams(-1,-1)); addView(guest, FrameLayout.LayoutParams(-1,-1))
@@ -322,10 +332,27 @@ class MainActivity : Activity() {
         sessionHandler.removeCallbacks(guestTimeout); guestResultToken++
         guest.showLive(mode)
         val fast = mode == GuestMode.FAST
-        sequence.start(if (fast) guestSettings.fastDelays else guestSettings.classicDelays, reviewMillis = if (fast) 0L else 2000L)
+        sequence.start(if (fast) guestSettings.fastDelays else guestSettings.classicDelays, reviewMillis = if (fast) 0L else 2000L, flash = guestSettings.screenFlash)
         // Defensive: the sequence may refuse a start if readiness changed.
         if (!sequence.active) showGuestHome()
         updateControls()
+    }
+    private fun resumeGuestSession() {
+        if (adminMode || sequence.active || !engineCanCapture || !engineLiveWanted || !guestSettings.hasPin) return
+        sessionHandler.removeCallbacks(guestTimeout); guestResultToken++
+        guest.showResumedLive()
+        if (!sequence.resume()) showGuestHome()
+        updateControls()
+    }
+    private fun setFlashBrightness(enabled: Boolean) {
+        if (enabled && originalBrightness == null) {
+            originalBrightness = window.attributes.screenBrightness
+            window.attributes = window.attributes.apply { screenBrightness = 1f }
+        } else if (!enabled) {
+            val previous = originalBrightness ?: return
+            originalBrightness = null
+            window.attributes = window.attributes.apply { screenBrightness = previous }
+        }
     }
     private fun showGuestHome() {
         if (sequence.active) return
@@ -335,7 +362,7 @@ class MainActivity : Activity() {
     private fun showGuestResult(view: SessionSequence.View) {
         val files = sequence.resultFiles()
         val token = ++guestResultToken
-        guest.showResult(files.size, view.successful)
+        guest.showResult(files.size, view.successful, view.resumable)
         armGuestTimeout()
         if (files.isEmpty()) return
         val title = guestSettings.title
@@ -403,13 +430,27 @@ class MainActivity : Activity() {
     }
     @Deprecated("Legacy back callback, enabled in the manifest")
     override fun onBackPressed() {
-        if (!::guest.isInitialized || sequence.active) return
+        if (!::guest.isInitialized) return
+        if (sequence.active) { if (!adminMode) sequence.stop(allowResume = true); return }
         if (adminMode) leaveAdmin()
         else if (guest.page == GuestScreen.Page.RESULT) showGuestHome()
     }
-    private fun pinInput() = EditText(this).apply {
+    private fun pinInput(max: Int = 4) = EditText(this).apply {
         inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
-        filters = arrayOf(InputFilter.LengthFilter(8)); hint = "4 à 8 chiffres"; setSingleLine(true)
+        keyListener = DigitsKeyListener.getInstance("0123456789")
+        setRawInputType(InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+        transformationMethod = android.text.method.PasswordTransformationMethod.getInstance()
+        filters = arrayOf(InputFilter.LengthFilter(max)); hint = if (max == 4) "••••" else "Ancien code PIN"
+        setSingleLine(true); gravity = Gravity.CENTER; textSize = 32f; letterSpacing = .25f
+        setTextColor(Color.rgb(246,239,226)); setHintTextColor(Color.rgb(126,133,135))
+        background = GradientDrawable().apply { setColor(Color.rgb(24,27,29)); cornerRadius = dp(15).toFloat(); setStroke(dp(1),Color.rgb(83,89,91)) }
+        setPadding(dp(16),dp(12),dp(16),dp(12))
+        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+    }
+    private fun focusPin(dialog: AlertDialog, input: EditText) {
+        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE or WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+        input.requestFocus()
+        input.post { if (dialog.isShowing) (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).showSoftInput(input,InputMethodManager.SHOW_IMPLICIT) }
     }
     private fun dialogFields(vararg views: View) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL; setPadding(dp(24),dp(12),dp(24),dp(8))
@@ -422,38 +463,93 @@ class MainActivity : Activity() {
             Toast.makeText(this,"Trop de tentatives. Réessayez dans quelques secondes.",Toast.LENGTH_SHORT).show(); return
         }
         val input = pinInput()
-        val dialog = AlertDialog.Builder(this).setTitle("Administration").setMessage("Saisissez votre code PIN.")
-            .setView(dialogFields(input)).setNegativeButton("Annuler", null).setPositiveButton("Ouvrir", null).create()
+        val gold = Color.rgb(222,193,145)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(32),dp(20),dp(32),dp(16))
+            background = GradientDrawable().apply { setColor(Color.rgb(35,39,41)); cornerRadius = dp(24).toFloat() }
+        }
+        val symbol = ImageView(this).apply {
+            setImageResource(R.drawable.ic_guest_settings); setColorFilter(gold); contentDescription = null
+        }
+        content.addView(symbol,LinearLayout.LayoutParams(dp(28),dp(28)))
+        content.addView(text("Administration",25f,Color.rgb(246,239,226)).apply { gravity = Gravity.CENTER; typeface = Typeface.create("sans-serif-medium",Typeface.NORMAL) },LinearLayout.LayoutParams(-1,-2))
+        content.addView(text("Entrez vos 4 chiffres",15f,Color.LTGRAY).apply { gravity = Gravity.CENTER },LinearLayout.LayoutParams(-1,-2))
+        content.addView(input,LinearLayout.LayoutParams(-1,dp(72)).apply { topMargin = dp(16) })
+        val cancel = Button(this).apply { text = "Annuler"; isAllCaps = false; setTextColor(Color.LTGRAY); background = ColorDrawable(Color.TRANSPARENT) }
+        content.addView(cancel,LinearLayout.LayoutParams(-1,dp(48)))
+        val dialog = AlertDialog.Builder(this).setView(content).create()
         pinDialog = dialog
-        dialog.setOnDismissListener { pinDialog = null }
+        cancel.setOnClickListener { dialog.dismiss() }
+        if (guestSettings.legacyPinPossible) {
+            content.addView(Button(this).apply {
+                text = "Ancien PIN (5 à 8 chiffres)"; isAllCaps = false; textSize = 12f
+                setTextColor(Color.LTGRAY); background = ColorDrawable(Color.TRANSPARENT)
+                setOnClickListener { dialog.dismiss(); requestLegacyPin() }
+            },LinearLayout.LayoutParams(-1,dp(44)))
+        }
+        var submitted = false
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                val pin = s?.toString() ?: return
+                if (pin.length != 4 || submitted) return
+                submitted = true
+                if (guestSettings.matches(pin)) {
+                    failedPins = 0
+                    // Record the new four-digit format after verifying a pre-0.6.1 PIN.
+                    if (guestSettings.legacyPinPossible) guestSettings.setPin(pin)
+                    dialog.dismiss(); enterAdmin()
+                } else { dialog.dismiss(); rejectPin() }
+            }
+        })
+        dialog.setOnDismissListener { if (pinDialog === dialog) pinDialog = null }
         dialog.setOnShowListener {
+            dialog.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            dialog.window?.setLayout(dp(360).coerceAtMost(resources.displayMetrics.widthPixels-dp(32)), WindowManager.LayoutParams.WRAP_CONTENT)
+            focusPin(dialog,input)
+        }
+        dialog.show()
+    }
+    private fun rejectPin() {
+        failedPins++
+        if (failedPins >= 5) {
+            failedPins = 0; pinBlockedUntil = SystemClock.elapsedRealtime() + 30000L
+            Toast.makeText(this,"Attendez 30 secondes avant de réessayer.",Toast.LENGTH_LONG).show()
+        } else Toast.makeText(this,"Code incorrect",Toast.LENGTH_SHORT).show()
+    }
+    private fun requestLegacyPin() {
+        if (!guestSettings.legacyPinPossible || SystemClock.elapsedRealtime() < pinBlockedUntil) return
+        val input = pinInput(8)
+        val dialog = AlertDialog.Builder(this).setTitle("Migration de l’ancien PIN")
+            .setMessage("Saisissez votre ancien code de 5 à 8 chiffres, puis choisissez un nouveau code de 4 chiffres.")
+            .setView(dialogFields(input)).setPositiveButton("Valider",null).setNegativeButton("Annuler",null).create()
+        pinDialog = dialog; dialog.setOnDismissListener { if (pinDialog === dialog) pinDialog = null }
+        dialog.setOnShowListener {
+            focusPin(dialog,input)
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-                if (guestSettings.matches(input.text.toString())) {
-                    failedPins = 0; dialog.dismiss(); enterAdmin()
-                } else {
-                    failedPins++; input.text.clear(); dialog.dismiss()
-                    if (failedPins >= 5) {
-                        failedPins = 0; pinBlockedUntil = SystemClock.elapsedRealtime() + 30000L
-                        Toast.makeText(this,"Attendez 30 secondes avant de réessayer.",Toast.LENGTH_LONG).show()
-                    } else Toast.makeText(this,"Code incorrect",Toast.LENGTH_SHORT).show()
-                }
+                if (input.text.length >= 5 && guestSettings.matches(input.text.toString(),legacy = true)) {
+                    failedPins = 0; dialog.dismiss(); configurePin(initial = true)
+                } else { dialog.dismiss(); rejectPin() }
             }
         }
         dialog.show()
     }
     private fun configurePin(initial: Boolean) {
-        val first = pinInput(); val second = pinInput().apply { hint = "Confirmer le code PIN" }
+        val first = pinInput().apply { hint = "Code PIN" }; val second = pinInput().apply { hint = "Confirmer" }
         val builder = AlertDialog.Builder(this).setTitle(if (initial) "Configurer le photobooth" else "Modifier le code PIN")
-            .setMessage("Choisissez un code administrateur de 4 à 8 chiffres et conservez-le.")
+            .setMessage("Choisissez un code administrateur de 4 chiffres et conservez-le.")
             .setView(dialogFields(first,second)).setPositiveButton("Enregistrer",null)
         if (!initial) builder.setNegativeButton("Annuler",null)
         else builder.setCancelable(false)
         val dialog = builder.create(); pinDialog = dialog
-        dialog.setOnDismissListener { pinDialog = null }
+        dialog.setOnDismissListener { if (pinDialog === dialog) pinDialog = null }
         dialog.setOnShowListener {
+            focusPin(dialog,first)
             dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val pin = first.text.toString()
-                if (!guestSettings.validPin(pin)) first.error = "4 à 8 chiffres requis"
+                if (!guestSettings.validPin(pin)) first.error = "4 chiffres requis"
                 else if (pin != second.text.toString()) second.error = "Les codes diffèrent"
                 else if (!guestSettings.setPin(pin)) first.error = "Enregistrement impossible"
                 else { dialog.dismiss(); if (initial) enterAdmin(); updateControls() }
@@ -484,11 +580,13 @@ class MainActivity : Activity() {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, CountdownAnimation.values().map { it.label })
             setSelection(guestSettings.animation.ordinal)
         }
+        val flash = CheckBox(this).apply { text = "Flash blanc à la prise de vue"; isChecked = guestSettings.screenFlash }
         val fields = dialogFields(text("Titre de l’accueil",14f),title,text("Sous-titre (facultatif)",14f),subtitle,
             text("Mode classique — secondes (0 à 30)",14f),delayRow(classic),
             text("Mode rafale — secondes (0 à 30)",14f),delayRow(fast),
             text("0 = aucun compte à rebours. La sauvegarde et la stabilisation restent obligatoires. Le mode rafale n’affiche pas les aperçus intermédiaires.",13f),
-            text("Animation du compte à rebours",14f),animation)
+            text("Animation du compte à rebours",14f),animation,flash,
+            text("Le flash augmente temporairement la luminosité de l’écran avant le déclenchement.",13f))
         val scroll = ScrollView(this).apply { addView(fields) }
         val dialog = AlertDialog.Builder(this).setTitle("Paramètres invités")
             .setView(scroll).setPositiveButton("Enregistrer",null).setNegativeButton("Annuler",null)
@@ -499,7 +597,7 @@ class MainActivity : Activity() {
                 if (invalid != null) { invalid.error = "0 à 30 secondes"; invalid.requestFocus() }
                 else if (guestSettings.save(title.text.toString(),subtitle.text.toString(),
                         classic.map { it.text.toString().toInt() }, fast.map { it.text.toString().toInt() },
-                        CountdownAnimation.values()[animation.selectedItemPosition])) {
+                        CountdownAnimation.values()[animation.selectedItemPosition],flash.isChecked)) {
                     guest.welcome(guestSettings.title,guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); dialog.dismiss()
                 } else title.error = "Enregistrement impossible"
             }
@@ -618,6 +716,8 @@ class MainActivity : Activity() {
     }
     override fun onStop() {
         if (::sequence.isInitialized) sequence.stop("Application passée en arrière-plan — séance arrêtée")
+        if (::guest.isInitialized) guest.resetFlash()
+        setFlashBrightness(false)
         super.onStop()
     }
     override fun onDestroy() {

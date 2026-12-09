@@ -133,4 +133,67 @@ class SessionSequenceTest {
         h.advance(2000); h.captureOk(); h.commitOk(); h.sequence.readiness(true)
         assertEquals(null,h.view.countdown); h.advance(0); assertEquals(2,h.calls)
     }
+    @Test fun flashWaitsForDisplayAndPreExposureHold() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0),flash=true)
+        h.advance(0); assertEquals(SessionSequence.Phase.FLASH,h.view.phase)
+        h.advance(600); assertEquals(0,h.calls)
+        h.sequence.flashReady(h.view.sessionId,1); h.advance(119); assertEquals(0,h.calls)
+        h.advance(1); assertEquals(1,h.calls); assertEquals(SessionSequence.Phase.CAPTURING,h.view.phase)
+    }
+    @Test fun flashTimeoutDoesNotShoot() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0),flash=true)
+        h.advance(0); h.advance(3000); assertEquals(0,h.calls); assertFalse(h.sequence.active)
+    }
+    @Test fun flashReadinessLostDoesNotShoot() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0),flash=true)
+        h.advance(0); h.sequence.flashReady(h.view.sessionId,1); h.sequence.readiness(false); h.advance(500)
+        assertEquals(0,h.calls); assertFalse(h.sequence.active)
+    }
+    @Test fun cancelFlashNeverShootsAndAllowsExplicitResume() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0),flash=true)
+        h.advance(0); val id=h.view.sessionId; h.sequence.stop(allowResume=true)
+        h.sequence.flashReady(id,1); h.advance(1000); assertEquals(0,h.calls); assertTrue(h.view.resumable)
+        assertTrue(h.sequence.resume()); h.advance(0); assertEquals(id,h.view.sessionId)
+        h.sequence.flashReady(id,1); h.advance(120); assertEquals(1,h.calls)
+    }
+    @Test fun flashRejectsStaleConfirmation() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0),flash=true)
+        h.advance(0); val id=h.view.sessionId
+        h.sequence.flashReady("wrong-id",1); h.sequence.flashReady(id,2); h.advance(1500); assertEquals(0,h.calls)
+        h.sequence.flashReady(id,1); h.advance(120); assertEquals(1,h.calls)
+    }
+    @Test fun resumePreservesSessionAndOnlyShootsMissingPhotos() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(1,2,3))
+        val id=h.view.sessionId; h.advance(1000); h.captureOk(); h.commitOk(); h.sequence.readiness(true)
+        h.sequence.stop(allowResume=true); assertTrue(h.view.resumable); assertEquals(1,h.view.count)
+        h.advance(60000); assertEquals(1,h.calls); assertTrue(h.sequence.resume()); assertEquals(id,h.view.sessionId); assertEquals(2,h.view.countdown)
+        h.advance(2000); h.captureOk(); h.commitOk(); h.sequence.readiness(true)
+        h.advance(3000); h.captureOk(); h.commitOk(); assertTrue(h.view.successful)
+        assertEquals(3,h.calls); assertEquals(listOf(1,2,3),h.manifests.map{it.size})
+    }
+    @Test fun resumeAfterInFlightCaptureWaitsForSavedIndex() {
+        val h=Harness(); h.start(); h.advance(5000); h.sequence.stop(allowResume=true)
+        assertFalse(h.sequence.resume()); h.captureOk(); assertFalse(h.sequence.resume()); h.commitOk()
+        assertTrue(h.view.resumable); assertFalse(h.sequence.resume()); h.sequence.readiness(true)
+        assertTrue(h.sequence.resume()); assertEquals(1,h.view.count); h.advance(5000); assertEquals(2,h.calls)
+    }
+    @Test fun uncertainCaptureAndStorageErrorCannotResume() {
+        val h=Harness(); h.start(); h.advance(5000); h.sequence.stop(allowResume=true)
+        h.pending!!(Result.failure(Exception("USB"))); h.sequence.readiness(true); assertFalse(h.sequence.resume())
+        val j=Harness(); j.start(); j.advance(5000); j.sequence.stop(allowResume=true); j.captureOk()
+        j.commit!!(Result.failure(Exception("disk"))); j.sequence.readiness(true); assertFalse(j.sequence.resume())
+    }
+    @Test fun backgroundCancellationCannotResumeEvenAfterGuestStop() {
+        val h=Harness(); h.start(); h.advance(5000); h.sequence.stop(allowResume=true)
+        h.sequence.stop("Background"); h.captureOk(); h.commitOk(); h.sequence.readiness(true)
+        assertFalse(h.view.resumable); assertFalse(h.sequence.resume())
+    }
+    @Test fun allThreeSavedDuringFinalCancellationStillComplete() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0))
+        repeat(3) { i ->
+            h.advance(0); if(i==2) h.sequence.stop(allowResume=true)
+            h.captureOk(); h.commitOk(); h.sequence.readiness(true)
+        }
+        assertTrue(h.view.successful); assertFalse(h.view.resumable); assertEquals(3,h.calls)
+    }
 }

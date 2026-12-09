@@ -16,24 +16,26 @@ internal class GuestSettings(context: Context) {
     private fun readDelays(key: String, defaults: List<Int>): List<Int> = defaults.mapIndexed { index, value ->
         prefs.getInt("${key}_$index", value).coerceIn(0, 30)
     }
-    fun save(title: String, subtitle: String, classic: List<Int>, fast: List<Int>, animation: CountdownAnimation): Boolean {
+    val screenFlash get() = prefs.getBoolean("screen_flash", true)
+    val legacyPinPossible get() = hasPin && !prefs.contains("pin_length")
+    fun save(title: String, subtitle: String, classic: List<Int>, fast: List<Int>, animation: CountdownAnimation, screenFlash: Boolean): Boolean {
         require(classic.size == 3 && fast.size == 3 && (classic + fast).all { it in 0..30 })
         val edit = prefs.edit().putString("title", title.trim().take(80).ifBlank { "Bienvenue au photobooth" })
-            .putString("subtitle", subtitle.trim().take(140)).putString("animation", animation.name)
+            .putString("subtitle", subtitle.trim().take(140)).putString("animation", animation.name).putBoolean("screen_flash", screenFlash)
         classic.forEachIndexed { index, value -> edit.putInt("classic_$index", value) }
         fast.forEachIndexed { index, value -> edit.putInt("fast_$index", value) }
         return edit.commit()
     }
     val hasPin get() = prefs.contains("pin_salt") && prefs.contains("pin_hash")
-    fun validPin(pin: String) = pin.matches(Regex("[0-9]{4,8}"))
+    fun validPin(pin: String) = pin.matches(Regex("[0-9]{4}"))
     fun setPin(pin: String): Boolean {
         require(validPin(pin))
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         return prefs.edit().putString("pin_salt", Base64.encodeToString(salt, Base64.NO_WRAP))
-            .putString("pin_hash", Base64.encodeToString(hash(salt, pin), Base64.NO_WRAP)).commit()
+            .putString("pin_hash", Base64.encodeToString(hash(salt, pin), Base64.NO_WRAP)).putInt("pin_length", 4).commit()
     }
-    fun matches(pin: String): Boolean {
-        if (!validPin(pin) || !hasPin) return false
+    fun matches(pin: String, legacy: Boolean = false): Boolean {
+        if (!hasPin || !(validPin(pin) || (legacy && legacyPinPossible && pin.matches(Regex("[0-9]{5,8}"))))) return false
         return runCatching {
             val salt = Base64.decode(prefs.getString("pin_salt", "")!!, Base64.NO_WRAP)
             val expected = Base64.decode(prefs.getString("pin_hash", "")!!, Base64.NO_WRAP)
@@ -46,4 +48,4 @@ internal class GuestSettings(context: Context) {
 }
 
 internal enum class GuestMode { CLASSIC, FAST }
-internal enum class CountdownAnimation(val label: String) { NONE("Aucune"), POP("Zoom léger"), FADE("Fondu") }
+internal enum class CountdownAnimation(val label: String) { NONE("Aucune"), POP("Zoom léger"), FADE("Fondu"), BOUNCE("Rebond"), SPIN("Tourbillon"), SLIDE("Glissade"), PULSE("Impact") }

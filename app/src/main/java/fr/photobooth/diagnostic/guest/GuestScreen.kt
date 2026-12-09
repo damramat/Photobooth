@@ -9,6 +9,8 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.view.Gravity
+import android.view.animation.OvershootInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.view.View
 import android.view.WindowInsets
 import android.widget.Button
@@ -22,7 +24,8 @@ import fr.photobooth.diagnostic.session.SessionSequence
 
 /** Guest-only presentation. Does not own a camera, filesystem, network or timer. */
 internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: () -> Unit,
-                           admin: () -> Unit, home: () -> Unit) : FrameLayout(context) {
+                           admin: () -> Unit, home: () -> Unit, resume: () -> Unit,
+                           private val flashReady: (String, Int) -> Unit, private val flashBrightness: (Boolean) -> Unit) : FrameLayout(context) {
     enum class Page { HOME, LIVE, RESULT }
     var page = Page.HOME; private set
     private val ink = Color.rgb(246,239,226)
@@ -42,7 +45,12 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private val startButton = action("Mode classique", true) { mode = GuestMode.CLASSIC; start(mode) }
     private val fastButton = action("Mode rafale", false) { mode = GuestMode.FAST; start(mode) }
     private val liveImage = image("Aperçu en direct")
-    private val reviewImage = image("Dernière photo prise")
+    private val reviewPanel = FrameLayout(context)
+    private val reviewImage = ReviewPhotoView(context).apply { contentDescription = "Dernière photo prise" }
+    private var reviewing = false
+    private val flashOverlay = View(context).apply { setBackgroundColor(Color.WHITE); visibility = GONE; isClickable = true; isFocusable = false }
+    private var flashRunning = false
+    private var flashEpoch = 0L
     private val reviewText = label("Photo enregistrée", 19f, ink, true)
     private val countdown = label("", 112f, Color.WHITE, true).apply { setShadowLayer(8f,0f,2f,Color.BLACK) }
     private val liveStatus = label("", 22f, ink, true)
@@ -52,7 +60,9 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private val resultImages = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
     private val resultNote = label("", 15f, muted)
     private var resultSlots = emptyList<ImageView>()
-    private val retry = action("Recommencer", false) { start(mode) }
+    private var resumeResult = false
+    private val retry = action("Recommencer", false) { if (resumeResult) resume() else start(mode) }
+    private val homeButton = action("Terminer", true, home)
     private val montage = image("Planche de trois photos").apply { visibility = GONE; setBackgroundColor(Color.TRANSPARENT) }
     private var ready = false
     private var adminConfigured = false
@@ -91,10 +101,16 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
             setPadding(dp(13),dp(13),dp(13),dp(13)); setOnClickListener { admin() }
         }
         homePanel.addView(gear, LayoutParams(dp(48),dp(48),Gravity.TOP or Gravity.END).apply { topMargin = dp(8); rightMargin = dp(8) })
-        homePanel.addView(availability, LayoutParams(dp(28),dp(28),Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(16) })
+        homePanel.addView(availability, LayoutParams(dp(19),dp(19),Gravity.TOP or Gravity.END).apply { topMargin = dp(23); rightMargin = dp(62) })
         livePanel.setBackgroundColor(Color.BLACK)
         livePanel.addView(liveImage, LayoutParams(-1,-1))
-        livePanel.addView(reviewImage, LayoutParams(-1,-1))
+        reviewPanel.addView(ImageView(context).apply {
+            setImageResource(R.drawable.guest_wood); scaleType = ImageView.ScaleType.CENTER_CROP
+            contentDescription = null; importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LayoutParams(-1,-1))
+        reviewPanel.addView(reviewImage, LayoutParams(-2,-2,Gravity.CENTER).apply { setMargins(dp(48),dp(66),dp(48),dp(76)) })
+        livePanel.addView(reviewPanel, LayoutParams(-1,-1))
+        reviewPanel.visibility = GONE
         livePanel.addView(countdown, LayoutParams(-1,-1).apply { gravity = Gravity.CENTER })
         livePanel.addView(liveStatus, LayoutParams(-1,-2,Gravity.TOP).apply { setMargins(dp(16),dp(14),dp(16),0) })
         liveStatus.background = rounded(Color.argb(200,20,27,26),16)
@@ -111,8 +127,9 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         resultPanel.addView(resultNote, LinearLayout.LayoutParams(-1,-2))
         val buttons = LinearLayout(context).apply { gravity = Gravity.CENTER; orientation = LinearLayout.HORIZONTAL }
         buttons.addView(retry, LinearLayout.LayoutParams(0,dp(62),1f).apply { rightMargin = dp(8) })
-        buttons.addView(action("Terminer", true, home), LinearLayout.LayoutParams(0,dp(62),1f).apply { leftMargin = dp(8) })
+        buttons.addView(homeButton, LinearLayout.LayoutParams(0,dp(62),1f).apply { leftMargin = dp(8) })
         resultPanel.addView(buttons, LinearLayout.LayoutParams(-1,-2).apply { topMargin = dp(8) })
+        addView(flashOverlay, LayoutParams(-1,-1))
         showHome()
     }
     fun welcome(title: String, subtitle: String) {
@@ -135,9 +152,10 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         availability.setColorFilter(when { unavailable -> Color.rgb(232,100,100); ready && configured -> Color.rgb(112,201,147); else -> gold })
     }
     fun showHome() { clearMedia(); switch(Page.HOME) }
+    fun showResumedLive() = showLive(mode)
     fun showLive(selectedMode: GuestMode) {
         mode = selectedMode; clearMedia(); switch(Page.LIVE)
-        liveStatus.text = "Préparez-vous !"; countdown.visibility = GONE; reviewImage.visibility = GONE
+        liveStatus.text = "Préparez-vous !"; countdown.visibility = GONE; reviewPanel.visibility = GONE
         reviewText.visibility = GONE; stopButton.isEnabled = true
     }
     fun frame(bitmap: Bitmap?) { if (page == Page.LIVE) liveImage.setImageBitmap(bitmap) }
@@ -145,12 +163,22 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     fun render(view: SessionSequence.View) {
         if (page != Page.LIVE) return
         val showingPhoto = view.phase == SessionSequence.Phase.REVIEW && reviewBitmap != null
-        if (showingPhoto) reviewImage.setImageBitmap(reviewBitmap) else reviewImage.setImageDrawable(null)
-        reviewImage.visibility = if (showingPhoto) VISIBLE else GONE
+        if (showingPhoto && !reviewing) {
+            reviewImage.setImageBitmap(reviewBitmap)
+            reviewImage.animate().cancel(); reviewImage.alpha = 0f; reviewImage.rotation = -7f
+            reviewImage.scaleX = .94f; reviewImage.scaleY = .94f
+            reviewImage.animate().alpha(1f).rotation(-3f).scaleX(1f).scaleY(1f).setDuration(240).setInterpolator(DecelerateInterpolator()).start()
+        } else if (!showingPhoto && reviewing) reviewImage.setImageDrawable(null)
+        reviewing = showingPhoto
+        reviewPanel.visibility = if (showingPhoto) VISIBLE else GONE
         reviewText.visibility = if (view.phase == SessionSequence.Phase.REVIEW) VISIBLE else GONE
+        reviewText.text = if (showingPhoto) "Votre photo ${view.count} sur ${view.target}" else "Photo enregistrée"
+        if (view.phase == SessionSequence.Phase.FLASH) beginFlash(view.sessionId, view.count + 1)
+        else if (view.phase != SessionSequence.Phase.CAPTURING) endFlash()
         renderDigit(view.countdown)
         liveStatus.text = when (view.phase) {
             SessionSequence.Phase.COUNTDOWN -> "Photo ${view.count + 1} sur ${view.target} · Souriez !"
+            SessionSequence.Phase.FLASH -> "Photo ${view.count + 1} sur ${view.target} · Souriez !"
             SessionSequence.Phase.CAPTURING -> "Photo ${view.count + 1} sur ${view.target} · Ne bougez plus"
             SessionSequence.Phase.REVIEW -> "Photo ${view.count} sur ${view.target}"
             else -> "${view.count} sur ${view.target} · Un instant…"
@@ -162,6 +190,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         if (digit == lastDigit) return
         lastDigit = digit
         countdown.animate().cancel(); countdown.alpha = 1f; countdown.scaleX = 1f; countdown.scaleY = 1f
+        countdown.rotation = 0f; countdown.translationY = 0f; countdown.translationX = 0f
         countdown.visibility = if (digit == null) GONE else VISIBLE
         countdown.text = digit?.toString().orEmpty()
         countdown.setBackgroundColor(Color.TRANSPARENT)
@@ -169,17 +198,36 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
             CountdownAnimation.NONE -> Unit
             CountdownAnimation.POP -> {
                 countdown.scaleX = 1.12f; countdown.scaleY = 1.12f
-                countdown.animate().scaleX(1f).scaleY(1f).setDuration(220).start()
+                countdown.animate().scaleX(1f).scaleY(1f).setInterpolator(DecelerateInterpolator()).setDuration(220).start()
             }
             CountdownAnimation.FADE -> {
-                countdown.alpha = .25f; countdown.animate().alpha(1f).setDuration(250).start()
+                countdown.alpha = .25f; countdown.animate().alpha(1f).setInterpolator(DecelerateInterpolator()).setDuration(250).start()
+            }
+            CountdownAnimation.BOUNCE -> {
+                countdown.scaleX = .25f; countdown.scaleY = .25f; countdown.translationY = -dp(60).toFloat()
+                countdown.animate().scaleX(1f).scaleY(1f).translationY(0f).setInterpolator(OvershootInterpolator(2.8f)).setDuration(550).start()
+            }
+            CountdownAnimation.SPIN -> {
+                countdown.rotation = -270f; countdown.scaleX = .15f; countdown.scaleY = .15f; countdown.alpha = .15f
+                countdown.animate().rotation(0f).scaleX(1f).scaleY(1f).alpha(1f).setInterpolator(OvershootInterpolator(1.7f)).setDuration(500).start()
+            }
+            CountdownAnimation.SLIDE -> {
+                countdown.translationX = dp(160).toFloat(); countdown.alpha = 0f
+                countdown.animate().translationX(0f).alpha(1f).setInterpolator(OvershootInterpolator(1.8f)).setDuration(420).start()
+            }
+            CountdownAnimation.PULSE -> {
+                countdown.scaleX = 1.85f; countdown.scaleY = 1.85f; countdown.alpha = .45f
+                countdown.animate().scaleX(1f).scaleY(1f).alpha(1f).setInterpolator(OvershootInterpolator(1.6f)).setDuration(440).start()
             }
         }
     }
-    fun showResult(count: Int, successful: Boolean) {
-        clearMedia(); switch(Page.RESULT)
+    fun showResult(count: Int, successful: Boolean, resumable: Boolean) {
+        endFlash(); clearMedia(keepFlash = true); switch(Page.RESULT)
+        resumeResult = resumable
+        retry.text = if (resumable) "Reprendre" else "Recommencer"
+        homeButton.text = if (successful) "Terminer" else "Accueil"
         resultTitle.text = if (successful) "Vos photos sont prêtes !" else "Séance interrompue"
-        resultMessage.text = if (successful) "Création de votre planche…" else "Vous pouvez recommencer dès que l’appareil est prêt."
+        resultMessage.text = if (successful) "Création de votre planche…" else if (resumable) "Reprenez les photos manquantes ou retournez à l’accueil." else "Vous pouvez recommencer dès que l’appareil est prêt."
         resultNote.text = if (count > 0) "$count photo${if (count > 1) "s" else ""} enregistrée${if (count > 1) "s" else ""} sur la borne." else "Aucune photo enregistrée pour cette séance."
         // The entire content area is reserved for the montage until delivery is implemented.
         resultImages.visibility = if (successful) INVISIBLE else VISIBLE; montage.visibility = GONE
@@ -209,7 +257,33 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         resultMessage.text = "Merci d’avoir posé !"
         resultNote.text = "Planche enregistrée · 3 photos originales conservées"
     }
-    fun clearMedia() {
+    private fun beginFlash(id: String, index: Int) {
+        if (flashRunning) return
+        flashRunning = true; val token = ++flashEpoch
+        flashOverlay.animate().cancel(); flashOverlay.alpha = 0f; flashOverlay.visibility = VISIBLE
+        flashBrightness(true)
+        flashOverlay.animate().alpha(1f).setInterpolator(DecelerateInterpolator()).setDuration(180).withEndAction {
+            // Cross two UI frame boundaries at full opacity before allowing the shutter request.
+            flashOverlay.postOnAnimation { flashOverlay.postOnAnimation {
+                if (flashRunning && token == flashEpoch && page == Page.LIVE) flashReady(id,index)
+            } }
+        }.start()
+    }
+    private fun endFlash() {
+        if (!flashRunning) return
+        flashRunning = false; val token = ++flashEpoch
+        flashOverlay.animate().cancel()
+        flashOverlay.animate().alpha(0f).setInterpolator(DecelerateInterpolator()).setDuration(220).withEndAction {
+            if (token == flashEpoch) { flashOverlay.visibility = GONE; flashBrightness(false) }
+        }.start()
+    }
+    fun resetFlash() {
+        ++flashEpoch; flashRunning = false; flashOverlay.animate().cancel(); flashOverlay.alpha = 0f
+        flashOverlay.visibility = GONE; flashBrightness(false)
+    }
+    fun clearMedia(keepFlash: Boolean = false) {
+        if (!keepFlash) resetFlash()
+        reviewing = false; reviewPanel.visibility = GONE; reviewImage.animate().cancel()
         renderDigit(null); montage.setImageDrawable(null); montage.visibility = GONE
         liveImage.setImageDrawable(null); reviewImage.setImageDrawable(null); reviewBitmap = null
         resultSlots.forEach { it.setImageDrawable(null) }; resultSlots = emptyList(); resultImages.removeAllViews()
