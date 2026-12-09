@@ -46,6 +46,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private var mode = GuestMode.CLASSIC
     private var animation = CountdownAnimation.PULSE
     private var lastDigit: Int? = null
+    private var countdownTone: android.media.ToneGenerator? = null
     private val startButton = action("Mode classique", true) { mode = GuestMode.CLASSIC; start(mode) }
     private val fastButton = action("Mode rafale", false) { mode = GuestMode.FAST; start(mode) }
     private val liveImage = image("Aperçu en direct")
@@ -162,6 +163,12 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         this.title.text = title; this.subtitle.text = subtitle
         this.subtitle.visibility = if (subtitle.isBlank()) GONE else VISIBLE
     }
+    fun countdownSound(enabled: Boolean) {
+        if(enabled && countdownTone==null) countdownTone=runCatching { android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC,65) }.getOrNull()
+        if(!enabled) releaseSound()
+    }
+    fun releaseSound() { countdownTone?.release(); countdownTone=null }
+    fun mirrorLive(enabled: Boolean) { liveImage.scaleX = if(enabled) -1f else 1f }
     fun countdownAnimation(value: CountdownAnimation) { animation = value }
     fun readiness(value: Boolean, configured: Boolean, unavailable: Boolean) {
         ready = value; adminConfigured = configured
@@ -220,6 +227,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         countdown.visibility = if (digit == null) GONE else VISIBLE
         countdown.text = digit?.toString().orEmpty()
         countdown.setBackgroundColor(Color.TRANSPARENT)
+        if(digit!=null) runCatching { countdownTone?.startTone(android.media.ToneGenerator.TONE_PROP_BEEP,110) }
         if (digit != null) when (animation) {
             CountdownAnimation.NONE -> Unit
             CountdownAnimation.POP -> {
@@ -309,6 +317,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     }
     fun clearMedia(keepFlash: Boolean = false) {
         if (!keepFlash) resetFlash()
+        countdownTone?.stopTone()
         reviewing = false; reviewPanel.visibility = GONE; reviewImage.animate().cancel()
         renderDigit(null); montage.setImageDrawable(null); montage.visibility = GONE
         liveImage.setImageDrawable(null); reviewImage.setImageDrawable(null); reviewBitmap = null

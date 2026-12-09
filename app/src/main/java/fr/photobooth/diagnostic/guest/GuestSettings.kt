@@ -1,13 +1,15 @@
 package fr.photobooth.diagnostic.guest
 
 import android.content.Context
+import fr.photobooth.diagnostic.event.EventProfile
 import java.security.MessageDigest
 import java.security.SecureRandom
 import android.util.Base64
 
 /** Local access guard for guests, not a remote authentication mechanism. */
-internal class GuestSettings(context: Context) {
-    private val prefs = context.getSharedPreferences("guest_settings", Context.MODE_PRIVATE)
+internal class GuestSettings(context: Context, eventId: String = EventProfile.INITIAL) {
+    private val prefs = context.getSharedPreferences(EventProfile.key("guest_settings", eventId), Context.MODE_PRIVATE)
+    private val security = context.getSharedPreferences("guest_settings", Context.MODE_PRIVATE)
     val title get() = prefs.getString("title", "Bienvenue au photobooth") ?: "Bienvenue au photobooth"
     val subtitle get() = prefs.getString("subtitle", "Souriez, créez de beaux souvenirs !") ?: ""
     val classicDelays get() = readDelays("classic", listOf(5, 3, 3))
@@ -30,30 +32,32 @@ internal class GuestSettings(context: Context) {
         BackdropStyle.valueOf(prefs.getString("background_${page.name}", page.defaultStyle.name) ?: page.defaultStyle.name)
     }.getOrDefault(page.defaultStyle)
     fun saveBackdrop(page: BackdropPage, style: BackdropStyle) = prefs.edit().putString("background_${page.name}", style.name).commit()
+    val sound get() = prefs.getBoolean("countdown_sound", false)
+    val mirror get() = prefs.getBoolean("mirror", false)
     val screenFlash get() = prefs.getBoolean("screen_flash", true)
-    val legacyPinPossible get() = hasPin && !prefs.contains("pin_length")
-    fun save(title: String, subtitle: String, classic: List<Int>, fast: List<Int>, animation: CountdownAnimation, screenFlash: Boolean, classicReview: Int = 2, fastReview: Int = 0): Boolean {
+    val legacyPinPossible get() = hasPin && !security.contains("pin_length")
+    fun save(title: String, subtitle: String, classic: List<Int>, fast: List<Int>, animation: CountdownAnimation, screenFlash: Boolean, classicReview: Int = 2, fastReview: Int = 0, mirror: Boolean = false, sound: Boolean = false): Boolean {
         require(classicReview in 0..10 && fastReview in 0..10)
         require(classic.size == 3 && fast.size == 3 && (classic + fast).all { it in 0..30 })
         val edit = prefs.edit().putString("title", title.trim().take(80).ifBlank { "Bienvenue au photobooth" })
-            .putString("subtitle", subtitle.trim().take(140)).putString("animation", animation.name).putBoolean("screen_flash", screenFlash).putInt("classic_review", classicReview).putInt("fast_review", fastReview)
+            .putString("subtitle", subtitle.trim().take(140)).putString("animation", animation.name).putBoolean("screen_flash", screenFlash).putInt("classic_review", classicReview).putInt("fast_review", fastReview).putBoolean("mirror", mirror).putBoolean("countdown_sound", sound)
         classic.forEachIndexed { index, value -> edit.putInt("classic_$index", value) }
         fast.forEachIndexed { index, value -> edit.putInt("fast_$index", value) }
         return edit.commit()
     }
-    val hasPin get() = prefs.contains("pin_salt") && prefs.contains("pin_hash")
+    val hasPin get() = security.contains("pin_salt") && security.contains("pin_hash")
     fun validPin(pin: String) = pin.matches(Regex("[0-9]{4}"))
     fun setPin(pin: String): Boolean {
         require(validPin(pin))
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        return prefs.edit().putString("pin_salt", Base64.encodeToString(salt, Base64.NO_WRAP))
+        return security.edit().putString("pin_salt", Base64.encodeToString(salt, Base64.NO_WRAP))
             .putString("pin_hash", Base64.encodeToString(hash(salt, pin), Base64.NO_WRAP)).putInt("pin_length", 4).commit()
     }
     fun matches(pin: String, legacy: Boolean = false): Boolean {
         if (!hasPin || !(validPin(pin) || (legacy && legacyPinPossible && pin.matches(Regex("[0-9]{5,8}"))))) return false
         return runCatching {
-            val salt = Base64.decode(prefs.getString("pin_salt", "")!!, Base64.NO_WRAP)
-            val expected = Base64.decode(prefs.getString("pin_hash", "")!!, Base64.NO_WRAP)
+            val salt = Base64.decode(security.getString("pin_salt", "")!!, Base64.NO_WRAP)
+            val expected = Base64.decode(security.getString("pin_hash", "")!!, Base64.NO_WRAP)
             MessageDigest.isEqual(expected, hash(salt, pin))
         }.getOrDefault(false)
     }

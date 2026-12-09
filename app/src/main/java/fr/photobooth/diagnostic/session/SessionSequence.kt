@@ -34,6 +34,13 @@ internal class SessionSequence(
     private var lastView: View? = null
 
     fun resultFiles(): List<File> = photos.toList()
+    /** Switching event discards only the in-memory result/resume token, never saved files. */
+    fun clearResult() {
+        check(!active)
+        id = ""; photos.clear(); resumable = false; successful = false; resumeRequested = false
+        stopReason = null; phase = Phase.IDLE; terminal = "Séance automatique : 3 photos"
+        publish()
+    }
 
     fun readiness(value: Boolean) {
         ready = value

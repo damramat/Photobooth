@@ -2,6 +2,9 @@ package fr.photobooth.diagnostic
 
 import android.app.Activity
 import fr.photobooth.diagnostic.admin.AdminUi
+import fr.photobooth.diagnostic.event.EventStore
+import fr.photobooth.diagnostic.event.EventProfile
+import fr.photobooth.diagnostic.event.EventArchive
 import android.app.AlertDialog
 import android.content.BroadcastReceiver
 import android.content.ClipData
@@ -89,6 +92,13 @@ class MainActivity : Activity() {
     private lateinit var sequence: SessionSequence
     private lateinit var guest: GuestScreen
     private lateinit var guestSettings: GuestSettings
+    private lateinit var events: EventStore
+    private lateinit var activeEvent: EventStore.Event
+    private lateinit var eventLabel: TextView
+    private var allGallery = true
+    private var exportEventId: String? = null
+    private var exportingEvent = false
+    private var backdropGeneration = 0L
     private var guestMode = GuestMode.CLASSIC
     private var montageEditor: MontageEditor? = null
     private val backdropBitmaps = mutableMapOf<BackdropPage, Bitmap?>()
@@ -159,7 +169,9 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         store = PhotoStore(this)
         exportFile = savedInstanceState?.getString("exportFile")?.let { File(it) }
-        guestSettings = GuestSettings(this)
+        events = EventStore(this); activeEvent = events.active()
+        guestSettings = GuestSettings(this, activeEvent.id)
+        exportEventId = savedInstanceState?.getString("exportEventId")
         canonDetected = hasCanonUsb()
         buildUi()
         loadBackdrops()
@@ -168,8 +180,9 @@ class MainActivity : Activity() {
             now = { SystemClock.elapsedRealtime() },
             capture = { done -> engine.captureForSession { result -> onUi { done(result) } } },
             persist = { id, files, done ->
+                val eventId = activeEvent.id
                 PhotoStore.io.execute {
-                    val result = runCatching { sessions.save(id, files) }
+                    val result = runCatching { sessions.save(id, files, eventId) }
                     onUi { done(result) }
                 }
             },
@@ -221,13 +234,13 @@ class MainActivity : Activity() {
         registerPrivate(usbReceiver, IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         })
-        capture.setOnClickListener { if (!sequence.active) engine.capture() }
+        capture.setOnClickListener { if (!sequence.active && !exportingEvent) engine.capture() }
         live.setOnClickListener { if (!sequence.active) engine.toggleLive() }
-        sessionStart.setOnClickListener { sequence.start(guestSettings.classicDelays) }
+        sessionStart.setOnClickListener { if(!exportingEvent) sequence.start(guestSettings.classicDelays) }
         sessionStop.setOnClickListener { sequence.stop() }
         updateControls()
         sessionHandler.post(sessionTicker)
-        append("Photobooth 0.8.1 · ES PTP Camera 1.0.3 · invités + administration")
+        append("Photobooth 0.9 · ES PTP Camera 1.0.3 · invités + administration")
         engine.start()
         applyWindowMode()
         // First installation has no default PIN. Owner must set one before guest captures.
@@ -235,20 +248,20 @@ class MainActivity : Activity() {
     }
     private fun updateControls() {
         val active = sequence.active
-        capture.isEnabled = engineCanCapture && !active
+        capture.isEnabled = engineCanCapture && !active && !exportingEvent
         live.isEnabled = engineCanToggle && !active
         reconnect.isEnabled = !active
-        quit.isEnabled = !active
+        quit.isEnabled = !active && !exportingEvent
         gallery.isEnabled = !active
-        sessionStart.isEnabled = engineCanCapture && engineLiveWanted && !active
+        sessionStart.isEnabled = engineCanCapture && engineLiveWanted && !active && !exportingEvent
         sessionStop.isEnabled = active
         sessionResult.isEnabled = !active && sequence.resultFiles().isNotEmpty()
-        returnToGuests.isEnabled = !active
+        returnToGuests.isEnabled = !active && !exportingEvent
         settingsButton.isEnabled = !active
         navigation.values.forEach { it.isEnabled = !active }
         val diagnostic = status.text.toString()
         val unavailable = !canonDetected || listOf("Canon absent", "Canon déconnecté", "Autorisation USB refusée", "Autorisation USB nécessaire", "Demande USB impossible", "Trois tentatives", "Reconnexion suspendue").any { diagnostic.startsWith(it) }
-        guest.readiness(engineCanCapture && engineLiveWanted && !active, guestSettings.hasPin, unavailable)
+        guest.readiness(engineCanCapture && engineLiveWanted && !active && !exportingEvent, guestSettings.hasPin, unavailable)
     }
     private fun hasCanonUsb(excluding: String? = null): Boolean =
         (getSystemService(Context.USB_SERVICE) as UsbManager).deviceList.values.any { it.vendorId == 0x04A9 && it.deviceName != excluding }
@@ -282,7 +295,10 @@ class MainActivity : Activity() {
             insets
         }
         val header = adminUi.row()
-        header.addView(adminUi.header("Photobooth", "Administration · V0.8.1"), LinearLayout.LayoutParams(0,-2,1f))
+        val headerTitle=adminUi.header("Photobooth", "Administration · V0.9")
+        eventLabel=adminUi.label("Événement : ${activeEvent.name}",13f,adminUi.accent)
+        adminUi.add(headerTitle,eventLabel,3)
+        header.addView(headerTitle, LinearLayout.LayoutParams(0,-2,1f))
         returnToGuests = adminUi.button("Mode invités",true) { if (!sequence.active) requestAdminNavigation { leaveAdmin() } }
         header.addView(returnToGuests); root.addView(header,LinearLayout.LayoutParams(-1,-2).apply { setMargins(dp(12),dp(8),dp(12),dp(12)) })
         val content = adminUi.row().apply { gravity=Gravity.TOP }
@@ -291,6 +307,7 @@ class MainActivity : Activity() {
             navigation[id]=it; adminUi.add(nav,it,6)
         }
         item("diagnostic","Diagnostic") { showDiagnostic() }
+        item("events","Événements") { showEvents() }
         settingsButton=item("settings","Prise de vue") { showSettings() }
         item("backgrounds","Fonds interface") { showBackdropSettings() }
         item("montages","Modèles de planche") { showMontageModes() }
@@ -299,7 +316,7 @@ class MainActivity : Activity() {
         adminBody=FrameLayout(this)
         val horizontal = resources.configuration.screenWidthDp >= 700
         if(horizontal) {
-            content.addView(nav,LinearLayout.LayoutParams(dp(190),-1).apply { rightMargin=dp(8) })
+            content.addView(adminUi.scroll(nav),LinearLayout.LayoutParams(dp(190),-1).apply { rightMargin=dp(8) })
             content.addView(adminBody,LinearLayout.LayoutParams(0,-1,1f))
             root.addView(content,LinearLayout.LayoutParams(-1,0,1f))
         } else {
@@ -358,7 +375,7 @@ class MainActivity : Activity() {
         historyScroll=ScrollView(this).apply { background=adminUi.rounded(0xff0d131b.toInt()); addView(history) }
         console.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.8.1 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.9 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
@@ -367,7 +384,7 @@ class MainActivity : Activity() {
         guest = GuestScreen(this, start = { mode -> startGuestSession(mode) }, stop = { sequence.stop(allowResume = true) },
             admin = { requestAdmin() }, home = { showGuestHome() }, resume = { resumeGuestSession() },
             flashReady = { id, index -> sequence.flashReady(id,index) }, flashBrightness = { setFlashBrightness(it) })
-        guest.welcome(guestSettings.title, guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation)
+        guest.welcome(guestSettings.title, guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); guest.mirrorLive(guestSettings.mirror); guest.countdownSound(guestSettings.sound)
         shell = FrameLayout(this).apply {
             addView(adminRoot, FrameLayout.LayoutParams(-1,-1)); addView(guest, FrameLayout.LayoutParams(-1,-1))
         }
@@ -396,6 +413,126 @@ class MainActivity : Activity() {
             .setPositiveButton("Abandonner") { _,_->action() }.show()
         else action()
     }
+    private fun showEvents() {
+        if(!adminMode || sequence.active) return
+        val body=adminUi.column(16)
+        body.addView(adminUi.header("Événements", "Préparez vos mariages séparément. La configuration active s’applique aux invités."))
+        adminUi.add(body,adminUi.button("Créer un événement",true) { editEvent(null) },12)
+        events.all().forEach { event ->
+            val selected=event.id==activeEvent.id
+            val card=adminUi.card(event.name,if(selected) "ACTIF · les prochaines séances seront associées ici" else "Configuration enregistrée")
+            if(!selected) adminUi.add(card,adminUi.button("Activer cet événement",true) {
+                AlertDialog.Builder(this).setTitle("Activer ${event.name} ?")
+                    .setMessage("Les réglages actuels et les photos des autres événements sont conservés.")
+                    .setNegativeButton("Annuler",null).setPositiveButton("Activer") { _,_-> activateEvent(event.id) }.show()
+            })
+            val actions=adminUi.row()
+            adminUi.pair(actions,adminUi.button("Renommer") { editEvent(event) },adminUi.button("Séances") { showEventSessions(event.id,0) })
+            adminUi.add(card,actions); adminUi.add(card,adminUi.button("Exporter l’événement (ZIP)") { chooseEventExport(event) })
+            adminUi.add(body,card,12)
+        }
+        adminUi.add(body,adminUi.label("Les anciennes séances indexées appartiennent à l’événement initial. Les JPEG sans séance (tests manuels ou récupération après arrêt brutal) restent dans la galerie globale.",13f,adminUi.muted),16)
+        showAdminPage("events",adminUi.scroll(body))
+    }
+    private fun editEvent(event:EventStore.Event?) {
+        val input=EditText(this).apply { setSingleLine(true); hint="Nom de l’événement"; filters=arrayOf(InputFilter.LengthFilter(80)); setText(event?.name.orEmpty()); selectAll() }
+        val dialog=AlertDialog.Builder(this).setTitle(if(event==null) "Nouvel événement" else "Renommer l’événement")
+            .setView(dialogFields(input)).setNegativeButton("Annuler",null).setPositiveButton("Enregistrer",null).create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val result=runCatching { if(event==null) events.create(input.text.toString()) else { events.rename(event.id,input.text.toString()); event } }
+                if(result.isFailure) input.error=result.exceptionOrNull()?.message ?: "Nom invalide"
+                else { activeEvent=events.active(); eventLabel.text="Événement : ${activeEvent.name}"; dialog.dismiss(); showEvents() }
+            }
+        }
+        dialog.show()
+    }
+    private fun activateEvent(id:String) {
+        if(!adminMode || sequence.active || backdropBusy || montageEditor!=null) return
+        try {
+            // Construct settings before committing the change; the PIN always comes from the same global store.
+            val next=GuestSettings(this,id)
+            events.activate(id); activeEvent=events.active(); guestSettings=next
+            eventLabel.text="Événement : ${activeEvent.name}"
+            guestResultToken++; sessionHandler.removeCallbacks(guestTimeout); sequence.clearResult()
+            guest.showHome(); guest.welcome(next.title,next.subtitle); guest.countdownAnimation(next.animation); guest.mirrorLive(next.mirror); guest.countdownSound(next.sound)
+            backdropBitmaps.clear(); applyBackdrops(); loadBackdrops(); allGallery=false
+            append("Événement actif : ${activeEvent.name}"); showEvents(); updateControls()
+        } catch(e:Exception) { Toast.makeText(this,"Activation impossible : ${e.message}",Toast.LENGTH_LONG).show() }
+    }
+    private fun showEventSessions(id:String, requestedPage:Int) {
+        if(!adminMode || sequence.active) return
+        val event=events.all().firstOrNull { it.id==id } ?: return
+        val body=adminUi.column(12)
+        body.addView(adminUi.header("Séances · ${event.name}","Photos originales et planches conservées par séance."))
+        val info=adminUi.label("Chargement…",14f,adminUi.muted); adminUi.add(body,info)
+        val list=adminUi.column(); body.addView(adminUi.scroll(list),LinearLayout.LayoutParams(-1,0,1f))
+        val footer=adminUi.row(); body.addView(footer)
+        adminUi.add(body,adminUi.button("Retour aux événements") { showEvents() })
+        showAdminPage("events",body); val token=adminRequest
+        galleryIo.execute {
+            val records=SessionStore(this).all().filter { it.eventId==id }
+            val originals=store.files().associateBy { it.name }; val montages=MontageStore(this).files().associateBy { it.name }
+            val pages=maxOf(1,(records.size+7)/8); val page=requestedPage.coerceIn(0,pages-1)
+            onUi {
+                if(!adminMode || adminRequest!=token) return@onUi
+                info.text="${records.size} séances · Page ${page+1}/$pages"
+                if(records.isEmpty()) adminUi.add(list,adminUi.card("Aucune séance", "Les prochaines séances de cet événement apparaîtront ici."))
+                records.drop(page*8).take(8).forEach { record ->
+                    val montage=montages["${record.id}.jpg"]
+                    val card=adminUi.card(SimpleDateFormat("dd/MM/yyyy HH:mm:ss",Locale.FRANCE).format(Date(record.modified)),"${record.photos.size} JPEG indexés · ${if(montage!=null) "planche disponible" else "sans planche"}")
+                    val row=adminUi.row()
+                    record.photos.forEachIndexed { index,name -> originals[name]?.let { file ->
+                        row.addView(adminUi.button("Photo ${index+1}") { showStoredPhoto(file,back={showEventSessions(id,page)}) },LinearLayout.LayoutParams(0,-2,1f))
+                    } }
+                    adminUi.add(card,row)
+                    montage?.let { file -> adminUi.add(card,adminUi.button("Voir / exporter la planche",true) { showStoredPhoto(file,true,back={showEventSessions(id,page)}) }) }
+                    adminUi.add(list,card,8)
+                }
+                adminUi.pair(footer,adminUi.button("Précédent") { showEventSessions(id,page-1) }.apply { isEnabled=page>0 },adminUi.button("Suivant") { showEventSessions(id,page+1) }.apply { isEnabled=page+1<pages })
+            }
+        }
+    }
+    private fun chooseEventExport(event:EventStore.Event) {
+        if(exportingEvent || exportEventId!=null || sequence.active) return
+        exportEventId=event.id
+        try {
+            startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type="application/zip"
+                putExtra(Intent.EXTRA_TITLE,"photobooth-${event.name.replace(Regex("[^\\p{L}\\p{N} _-]"),"_")}.zip")
+            },340)
+        } catch(e:Exception) { exportEventId=null; Toast.makeText(this,"Export impossible : ${e.message}",Toast.LENGTH_LONG).show() }
+    }
+    private fun writeEventArchive(id:String,uri:android.net.Uri) {
+        if(exportingEvent || !EventProfile.valid(id)) return
+        exportingEvent=true; updateControls()
+        Toast.makeText(this,"Export de l’événement en cours…",Toast.LENGTH_SHORT).show()
+        // Snapshot behind pending JPEG and montage jobs, then stream on a separate worker.
+        PhotoStore.io.execute {
+            val snapshot=runCatching {
+                val records=SessionStore(this).all().filter { it.eventId==id }
+                val photos=store.files().associateBy { it.name }; val montages=MontageStore(this).files().associateBy { it.name }
+                val entries=mutableListOf<EventArchive.Entry>(); var missing=0
+                records.forEach { record ->
+                    entries.add(EventArchive.Entry("sessions/${record.id}.json",record.index))
+                    record.photos.distinct().forEach { name ->
+                        val file=photos[name]; if(file==null) missing++ else entries.add(EventArchive.Entry("photos/$name",file))
+                    }
+                    montages["${record.id}.jpg"]?.let { entries.add(EventArchive.Entry("planches/${it.name}",it)) }
+                }
+                val unique=entries.distinctBy { it.path }
+                unique to "Export ZIP : ${records.size} séances, ${unique.size} fichiers${if(missing>0) " · $missing JPEG manquants" else ""}"
+            }
+            EventArchive.io.execute {
+                val result=snapshot.mapCatching { (entries,message) ->
+                    contentResolver.openOutputStream(uri,"w")?.use { EventArchive.write(it,entries) } ?: error("Destination inaccessible")
+                    message
+                }
+                onUi { exportingEvent=false; updateControls(); val message=result.getOrElse { "Échec export (archive éventuellement partielle) : ${it.message}" }; append(message); Toast.makeText(this,message,Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
     private fun showSecurity() {
         val body=adminUi.column(16)
         body.addView(adminUi.header("Sécurité", "Accès à l’administration de la borne"))
@@ -404,7 +541,7 @@ class MainActivity : Activity() {
         adminUi.add(body,card,20); showAdminPage("security",adminUi.scroll(body))
     }
     private fun startGuestSession(mode: GuestMode) {
-        if (adminMode || sequence.active || !engineCanCapture || !engineLiveWanted || !guestSettings.hasPin) return
+        if (adminMode || exportingEvent || sequence.active || !engineCanCapture || !engineLiveWanted || !guestSettings.hasPin) return
         sessionHandler.removeCallbacks(guestTimeout); guestResultToken++
         guestMode = mode
         guest.showLive(mode)
@@ -415,7 +552,7 @@ class MainActivity : Activity() {
         updateControls()
     }
     private fun resumeGuestSession() {
-        if (adminMode || sequence.active || !engineCanCapture || !engineLiveWanted || !guestSettings.hasPin) return
+        if (adminMode || exportingEvent || sequence.active || !engineCanCapture || !engineLiveWanted || !guestSettings.hasPin) return
         sessionHandler.removeCallbacks(guestTimeout); guestResultToken++
         guest.showResumedLive()
         if (!sequence.resume()) showGuestHome()
@@ -434,7 +571,7 @@ class MainActivity : Activity() {
     private fun showGuestHome() {
         if (sequence.active) return
         guestResultToken++; sessionHandler.removeCallbacks(guestTimeout)
-        guest.welcome(guestSettings.title, guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); guest.showHome(); updateControls()
+        guest.welcome(guestSettings.title, guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); guest.mirrorLive(guestSettings.mirror); guest.countdownSound(guestSettings.sound); guest.showHome(); updateControls()
     }
     private fun showGuestResult(view: SessionSequence.View) {
         val files = sequence.resultFiles()
@@ -442,7 +579,7 @@ class MainActivity : Activity() {
         guest.showResult(files.size, view.successful, view.resumable)
         armGuestTimeout()
         if (files.isEmpty()) return
-        val template = MontageSettings(this).load(guestMode, guestSettings.title, guestSettings.subtitle)
+        val template = MontageSettings(this,activeEvent.id).load(guestMode, guestSettings.title, guestSettings.subtitle)
         val id = view.sessionId
         PhotoStore.io.execute {
             val images = files.map { file ->
@@ -477,7 +614,7 @@ class MainActivity : Activity() {
         applyWindowMode(); updateControls()
     }
     private fun leaveAdmin() {
-        if (sequence.active) return
+        if (sequence.active || exportingEvent) { if(exportingEvent) Toast.makeText(this,"Attendez la fin de l’export",Toast.LENGTH_SHORT).show(); return }
         adminMode = false; adminRequest++; showDiagnostic(); preview.setImageDrawable(null)
         adminRoot.visibility = View.GONE; guest.visibility = View.VISIBLE
         showGuestHome(); applyWindowMode()
@@ -660,6 +797,8 @@ class MainActivity : Activity() {
             setSelection(guestSettings.animation.ordinal)
         }
         val flash = CheckBox(this).apply { text = "Flash blanc à la prise de vue"; isChecked = guestSettings.screenFlash }
+        val mirror = CheckBox(this).apply { text="Live View en miroir (photos inchangées)"; isChecked=guestSettings.mirror }
+        val sound = CheckBox(this).apply { text="Son à chaque chiffre du compte à rebours"; isChecked=guestSettings.sound }
         val fields = adminUi.column(16)
         fields.addView(adminUi.header("Prise de vue et accueil", "Réglez le rythme de chaque mode et les textes affichés aux invités."))
         val welcome=adminUi.card("Accueil", "Le fond se règle dans Fonds interface.")
@@ -672,10 +811,10 @@ class MainActivity : Activity() {
         adminUi.add(fields,modeCard("Mode classique",classic,reviewClassic),12)
         adminUi.add(fields,modeCard("Mode rafale",fast,reviewFast),12)
         val effects=adminUi.card("Effets visuels", "Un décompte à zéro ne contourne jamais les sécurités du Canon.")
-        adminUi.add(effects,adminUi.label("Animation du compte à rebours")); adminUi.add(effects,animation); adminUi.add(effects,flash)
+        adminUi.add(effects,adminUi.label("Animation du compte à rebours")); adminUi.add(effects,animation); adminUi.add(effects,flash); adminUi.add(effects,mirror); adminUi.add(effects,sound)
         adminUi.add(fields,effects,12)
         val page=adminUi.column(8); page.addView(adminUi.scroll(fields),LinearLayout.LayoutParams(-1,0,1f))
-        fun signature()=listOf(title.text.toString(),subtitle.text.toString(),animation.selectedItemPosition,flash.isChecked,reviewClassic.text.toString(),reviewFast.text.toString()) + (classic+fast).map{it.text.toString()}
+        fun signature()=listOf(title.text.toString(),subtitle.text.toString(),animation.selectedItemPosition,flash.isChecked,mirror.isChecked,sound.isChecked,reviewClassic.text.toString(),reviewFast.text.toString()) + (classic+fast).map{it.text.toString()}
         var savedSignature=signature()
         val actions=adminUi.row()
         val feedback=adminUi.label("Les réglages sont appliqués après enregistrement.",13f,adminUi.muted)
@@ -685,8 +824,8 @@ class MainActivity : Activity() {
             if(invalid!=null) { invalid.error="0 à 30 secondes"; invalid.requestFocus(); feedback.text="Vérifiez les délais." }
             else if((reviewClassic.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewClassic.error="0 à 10 secondes"; reviewClassic.requestFocus(); feedback.text="Vérifiez la durée d’aperçu." }
             else if((reviewFast.text.toString().toIntOrNull() ?: -1) !in 0..10) { reviewFast.error="0 à 10 secondes"; reviewFast.requestFocus(); feedback.text="Vérifiez la durée d’aperçu." }
-            else if(guestSettings.save(title.text.toString(),subtitle.text.toString(),classic.map{it.text.toString().toInt()},fast.map{it.text.toString().toInt()},CountdownAnimation.values()[animation.selectedItemPosition],flash.isChecked,reviewClassic.text.toString().toInt(),reviewFast.text.toString().toInt())) {
-                guest.welcome(guestSettings.title,guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); feedback.text="Réglages enregistrés."; savedSignature=signature()
+            else if(guestSettings.save(title.text.toString(),subtitle.text.toString(),classic.map{it.text.toString().toInt()},fast.map{it.text.toString().toInt()},CountdownAnimation.values()[animation.selectedItemPosition],flash.isChecked,reviewClassic.text.toString().toInt(),reviewFast.text.toString().toInt(),mirror.isChecked,sound.isChecked)) {
+                guest.welcome(guestSettings.title,guestSettings.subtitle); guest.countdownAnimation(guestSettings.animation); guest.mirrorLive(guestSettings.mirror); guest.countdownSound(guestSettings.sound); feedback.text="Réglages enregistrés."; savedSignature=signature()
                 (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(title.windowToken,0)
             } else feedback.text="Enregistrement impossible."
         }); page.addView(actions)
@@ -698,7 +837,7 @@ class MainActivity : Activity() {
         body.addView(adminUi.header("Modèles de planche", "Personnalisez le JPEG final pour chaque mode, indépendamment des fonds de l’interface."))
         GuestMode.values().forEach { mode ->
             val name=if(mode==GuestMode.CLASSIC) "Mode classique" else "Mode rafale"
-            val t=MontageSettings(this).load(mode,guestSettings.title,guestSettings.subtitle)
+            val t=MontageSettings(this,activeEvent.id).load(mode,guestSettings.title,guestSettings.subtitle)
             val card=adminUi.card(name,"${t.layout.label} · ${t.layout.width} × ${t.layout.height} px")
             adminUi.add(card,adminUi.label("Fond image : ${if(t.background!=null) "importé" else "aucun"}  ·  Cadre PNG : ${if(t.overlay!=null) "importé" else "aucun"}",13f,adminUi.muted))
             adminUi.add(card,adminUi.button("Modifier la planche",true) { openMontageEditor(mode) })
@@ -708,8 +847,8 @@ class MainActivity : Activity() {
     }
     private fun openMontageEditor(mode:GuestMode) {
         if(!adminMode || sequence.active || montageEditor!=null) return
-        val template=MontageSettings(this).load(mode,guestSettings.title,guestSettings.subtitle)
-        val editor=MontageEditor(this,mode,template,launchPicker={ overlay ->
+        val template=MontageSettings(this,activeEvent.id).load(mode,guestSettings.title,guestSettings.subtitle)
+        val editor=MontageEditor(this,mode,template,eventId=activeEvent.id,launchPicker={ overlay ->
             val request=if(overlay) 321 else 320
             try { startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/*"; addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) },request) }
             catch(_:android.content.ActivityNotFoundException) { startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/*"; addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) },request) }
@@ -718,13 +857,16 @@ class MainActivity : Activity() {
         showAdminPage("montages",editor.build())
     }
     private fun loadBackdrops() {
+        val eventId=activeEvent.id; val token=++backdropGeneration
         PhotoStore.io.execute {
             val backgrounds = BackdropPage.values().associateWith { page ->
-                try { BackdropStore(this).load(page) } catch (_: OutOfMemoryError) { null }
+                try { BackdropStore(this,eventId).load(page) } catch (_: OutOfMemoryError) { null }
             }
             onUi {
+                if(token != backdropGeneration || eventId != activeEvent.id) { backgrounds.values.forEach { it?.recycle() }; return@onUi }
                 backdropBitmaps.putAll(backgrounds)
                 applyBackdrops()
+                if(adminMode && adminPage=="backgrounds") showBackdropSettings()
             }
         }
     }
@@ -831,9 +973,10 @@ class MainActivity : Activity() {
     private fun importBackdrop(page: BackdropPage, uri: android.net.Uri) {
         if (!adminMode || backdropBusy) return
         backdropBusy=true
+        val eventId=activeEvent.id
         PhotoStore.io.execute {
             val result=runCatching {
-                val storage=BackdropStore(this)
+                val storage=BackdropStore(this,eventId)
                 storage.importImage(page,uri)
                 storage.load(page) ?: error("Image enregistrée mais illisible")
             }
@@ -888,12 +1031,21 @@ class MainActivity : Activity() {
         val tabs=adminUi.row()
         adminUi.pair(tabs,adminUi.button("Photos originales",!isMontage) { showGallery() },adminUi.button("Planches finales",isMontage) { showMontages() })
         adminUi.add(body,tabs,12)
+        val filter=adminUi.row()
+        adminUi.pair(filter,adminUi.button("Tous les fichiers",allGallery) { allGallery=true; showGalleryPage(isMontage,0) },adminUi.button("Événement actif",!allGallery) { allGallery=false; showGalleryPage(isMontage,0) })
+        adminUi.add(body,filter); adminUi.add(body,adminUi.button("Historique des séances de l’événement actif") { showEventSessions(activeEvent.id,0) })
+        val eventId=activeEvent.id; val showAll=allGallery
         val info=adminUi.label("Chargement…",14f,adminUi.muted); adminUi.add(body,info)
         val grid=adminUi.column(); body.addView(adminUi.scroll(grid),LinearLayout.LayoutParams(-1,0,1f))
         val footer=adminUi.row(); body.addView(footer)
         showAdminPage("gallery",body); val token=adminRequest
         galleryIo.execute {
-            val files=if(isMontage) MontageStore(this).files() else store.files()
+            val allFiles=if(isMontage) MontageStore(this).files() else store.files()
+            val files=if(showAll) allFiles else {
+                val records=SessionStore(this).all().filter { it.eventId==eventId }
+                val names=if(isMontage) records.map { "${it.id}.jpg" }.toSet() else records.flatMap { it.photos }.toSet()
+                allFiles.filter { it.name in names }
+            }
             val perPage=9; val pages=maxOf(1,(files.size+perPage-1)/perPage); val page=requestedPage.coerceIn(0,pages-1)
             val chosen=files.drop(page*perPage).take(perPage)
             onUi {
@@ -930,13 +1082,13 @@ class MainActivity : Activity() {
             }
         }
     }
-    private fun showStoredPhoto(file:File,isMontage:Boolean=false,page:Int=0) {
+    private fun showStoredPhoto(file:File,isMontage:Boolean=false,page:Int=0,back:(()->Unit)?=null) {
         val body=adminUi.column(12)
         body.addView(adminUi.header(if(isMontage) "Planche finale" else displayName(file),"${file.length()} octets · JPEG enregistré"))
         val image=ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK); contentDescription="Aperçu JPEG" }
         body.addView(image,LinearLayout.LayoutParams(-1,0,1f).apply {topMargin=dp(12);bottomMargin=dp(12)})
         val actions=adminUi.row()
-        adminUi.pair(actions,adminUi.button("Retour galerie") { showGalleryPage(isMontage,page) },adminUi.button("Exporter le JPEG",true) {
+        adminUi.pair(actions,adminUi.button("Retour") { if(back!=null) back() else showGalleryPage(isMontage,page) },adminUi.button("Exporter le JPEG",true) {
             exportFile=file
             try { startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply { addCategory(Intent.CATEGORY_OPENABLE); type="image/jpeg"; putExtra(Intent.EXTRA_TITLE,file.name) },301) }
             catch(e:Exception) { exportFile=null; append("Export impossible : ${e.message}"); Toast.makeText(this,"Export impossible",Toast.LENGTH_LONG).show() }
@@ -966,6 +1118,12 @@ class MainActivity : Activity() {
             else if(adminMode && adminPage=="backgrounds") showBackdropSettings(page)
             return
         }
+        if (requestCode == 340) {
+            val id=exportEventId; exportEventId=null
+            val uri=data?.data
+            if(resultCode==RESULT_OK && id!=null && uri!=null) writeEventArchive(id,uri)
+            return
+        }
         if (requestCode != 301) return
         val file = exportFile; exportFile = null
         val uri = data?.data
@@ -988,7 +1146,7 @@ class MainActivity : Activity() {
         historyScroll.post { if(alive) historyScroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
     override fun onSaveInstanceState(outState: Bundle) {
-        super.onSaveInstanceState(outState); exportFile?.let { outState.putString("exportFile", it.path) }
+        super.onSaveInstanceState(outState); exportFile?.let { outState.putString("exportFile", it.path) }; exportEventId?.let { outState.putString("exportEventId",it) }
     }
     override fun onStop() {
         if (::sequence.isInitialized) sequence.stop("Application passée en arrière-plan — séance arrêtée")
@@ -1002,7 +1160,7 @@ class MainActivity : Activity() {
         montageEditor?.dismiss()
         sessionHandler.removeCallbacks(sessionTicker)
         sessionHandler.removeCallbacks(guestTimeout)
-        if (::guest.isInitialized) guest.clearMedia()
+        if (::guest.isInitialized) { guest.clearMedia(); guest.releaseSound() }
         if(::engine.isInitialized) {
             unregisterReceiver(permissionReceiver); unregisterReceiver(usbReceiver); engine.close()
         }

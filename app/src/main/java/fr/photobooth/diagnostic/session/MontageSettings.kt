@@ -1,6 +1,7 @@
 package fr.photobooth.diagnostic.session
 
 import android.content.Context
+import fr.photobooth.diagnostic.event.EventProfile
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
@@ -12,9 +13,9 @@ import java.io.File
 import java.util.UUID
 
 /** One independently editable planche per guest mode. Existing JPEGs are never regenerated. */
-internal class MontageSettings(context: Context) {
+internal class MontageSettings(context: Context, eventId: String = EventProfile.INITIAL) {
     private val app=context.applicationContext
-    private val prefs=app.getSharedPreferences("montage_templates",Context.MODE_PRIVATE)
+    private val prefs=app.getSharedPreferences(EventProfile.key("montage_templates",eventId),Context.MODE_PRIVATE)
     private val assets=File(app.filesDir,"montage_assets")
     fun load(mode: GuestMode, title: String, subtitle: String): MontageTemplate {
         val k=mode.name+"_"

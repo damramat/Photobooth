@@ -23,12 +23,13 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import fr.photobooth.diagnostic.guest.GuestMode
+import fr.photobooth.diagnostic.event.EventProfile
 import fr.photobooth.diagnostic.storage.PhotoStore
 
 /** Embedded admin editor; debounced previews use the production renderer. */
 internal class MontageEditor(private val activity: Activity, private val mode: GuestMode,
-    private val initial: MontageTemplate, private val launchPicker: (Boolean) -> Unit, private val closed: () -> Unit, private val back: () -> Unit) {
-    private val settings=MontageSettings(activity)
+    private val initial: MontageTemplate, private val eventId: String = EventProfile.INITIAL, private val launchPicker: (Boolean) -> Unit, private val closed: () -> Unit, private val back: () -> Unit) {
+    private val settings=MontageSettings(activity,eventId)
     private val ui=AdminUi(activity)
     private var opened=true
     private var busy=false
@@ -51,7 +52,7 @@ internal class MontageEditor(private val activity: Activity, private val mode: G
     private val gap=field(initial.gap.toString(),3,true)
     private val size=field(initial.textSize.toString(),3,true)
     private val crop=CheckBox(activity).apply { text="Remplir les cadres (recadrage au centre)"; isChecked=initial.crop }
-    private val realPhotos=CheckBox(activity).apply { text="Tester avec les 3 dernières photos enregistrées" }
+    private val realPhotos=CheckBox(activity).apply { text="Tester avec la dernière séance de cet événement" }
     private val preview=ImageView(activity).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(0xff17191b.toInt()); contentDescription="Aperçu de la planche" }
     private val status=label("")
     private val bgLabel=label("")
@@ -196,8 +197,8 @@ internal class MontageEditor(private val activity: Activity, private val mode: G
                 val bitmaps=mutableListOf<android.graphics.Bitmap>()
                 try {
                     if(usePhotos) {
-                        val source=PhotoStore(activity); val files=source.files().take(3).reversed()
-                        require(files.size==3) { "Trois JPEG doivent être disponibles dans la galerie." }
+                        val source=PhotoStore(activity); val files=SessionStore(activity).all().firstOrNull { it.eventId==eventId && it.photos.size==3 }?.let { record -> val indexed=source.files().associateBy { it.name }; record.photos.mapNotNull { indexed[it] } } ?: emptyList()
+                        require(files.size==3) { "Une séance de trois JPEG est nécessaire dans cet événement." }
                         files.forEach { bitmaps.add(source.preview(it) ?: error("Photo illisible : ${it.name}")) }
                     }
                     MontageStore(activity).render(t,bitmaps)

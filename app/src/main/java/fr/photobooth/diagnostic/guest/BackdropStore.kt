@@ -1,6 +1,7 @@
 package fr.photobooth.diagnostic.guest
 
 import android.content.Context
+import fr.photobooth.diagnostic.event.EventProfile
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
@@ -15,8 +16,8 @@ import fr.photobooth.diagnostic.R
 import java.io.File
 
 /** Local normalized copies; no dependency on the document provider after import. */
-internal class BackdropStore(private val context: Context) {
-    private fun file(page: BackdropPage) = File(context.filesDir, "guest_background_${page.name}.jpg")
+internal class BackdropStore(private val context: Context, private val eventId: String = EventProfile.INITIAL) {
+    private fun file(page: BackdropPage) = File(context.filesDir, EventProfile.key("guest_background_${page.name}",eventId)+".jpg")
     fun load(page: BackdropPage): Bitmap? = AtomicFile(file(page)).let { atomic ->
         runCatching { atomic.openRead().use { BitmapFactory.decodeStream(it) } }.getOrNull()
     }
