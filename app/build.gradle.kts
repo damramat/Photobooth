@@ -12,8 +12,8 @@ android {
         applicationId = "fr.photobooth.diagnostic"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "0.4"
+        versionCode = 9
+        versionName = "0.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

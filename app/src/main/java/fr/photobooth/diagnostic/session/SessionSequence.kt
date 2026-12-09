@@ -11,14 +11,17 @@ internal class SessionSequence(
     private val render: (View) -> Unit,
     private val log: (String) -> Unit
 ) {
-    enum class Phase { IDLE, COUNTDOWN, CAPTURING, SAVING, WAIT_READY, FINISHED }
-    data class View(val active: Boolean, val text: String, val countdown: Int?, val count: Int)
+    enum class Phase { IDLE, COUNTDOWN, CAPTURING, SAVING, REVIEW, WAIT_READY, FINISHED }
+    data class View(val active: Boolean, val text: String, val countdown: Int?, val count: Int, val phase: Phase, val target: Int, val sessionId: String,
+                    val successful: Boolean, val stopping: Boolean)
     private var phase = Phase.IDLE
     val active get() = phase != Phase.IDLE && phase != Phase.FINISHED
     private var ready = false
     private var id = ""
     private var target = 3
     private var seconds = 5
+    private var reviewMillis = 0L
+    private var successful = false
     private var deadline = 0L
     private var stopReason: String? = null
     private val photos = mutableListOf<File>()
@@ -33,9 +36,10 @@ internal class SessionSequence(
         else if (value && phase == Phase.WAIT_READY) countdown()
         publish()
     }
-    fun start(count: Int = 3, delaySeconds: Int = 5) {
+    fun start(count: Int = 3, delaySeconds: Int = 5, reviewMillis: Long = 0) {
         if (active || !ready) return
-        require(count in 1..4 && delaySeconds in 3..10)
+        require(count in 1..4 && delaySeconds in 3..10 && reviewMillis in 0..5000)
+        this.reviewMillis = reviewMillis; successful = false
         id = UUID.randomUUID().toString(); target = count; seconds = delaySeconds
         photos.clear(); stopReason = null
         log("Séance $id : $target photos, compte à rebours ${seconds}s")
@@ -59,6 +63,7 @@ internal class SessionSequence(
                     }
                 }
             }
+            Phase.REVIEW -> if (now() >= deadline) nextWhenReady()
             Phase.WAIT_READY -> if (now() >= deadline) finish("Canon non prêt — séance interrompue")
             else -> Unit
         }
@@ -75,10 +80,14 @@ internal class SessionSequence(
             if (id != token || phase != Phase.SAVING || photos.size != snapshot.size) return@persist
             if (saved.isFailure) finish("Index séance non sauvegardé — JPEG conservés dans la galerie")
             else if (stopReason != null) finish(stopReason!!)
-            else if (photos.size >= target) finish("Séance terminée")
-            else if (ready) countdown()
-            else { phase = Phase.WAIT_READY; deadline = now() + 20000L; publish() }
+            else if (photos.size >= target) finish("Séance terminée", success = true)
+            else if (reviewMillis > 0) { phase = Phase.REVIEW; deadline = now() + reviewMillis; publish() }
+            else nextWhenReady()
         }
+    }
+    private fun nextWhenReady() {
+        if (ready) countdown()
+        else { phase = Phase.WAIT_READY; deadline = now() + 20000L; publish() }
     }
     fun stop(reason: String = "Séance arrêtée") {
         if (!active) return
@@ -86,7 +95,8 @@ internal class SessionSequence(
             stopReason = reason; publish() // let the in-flight capture/save settle
         } else finish(reason)
     }
-    private fun finish(reason: String) {
+    private fun finish(reason: String, success: Boolean = false) {
+        successful = success
         phase = Phase.FINISHED
         terminal = "$reason · ${photos.size}/$target JPEG sauvegardés"
         log("Séance $id : $terminal")
@@ -99,9 +109,10 @@ internal class SessionSequence(
             Phase.COUNTDOWN -> "Photo ${photos.size+1}/$target — préparez-vous !"
             Phase.CAPTURING -> "Photo ${photos.size+1}/$target — prise de vue et sauvegarde…"
             Phase.SAVING -> "Photo ${photos.size}/$target — enregistrement de la séance…"
+            Phase.REVIEW -> "Photo ${photos.size}/$target — aperçu"
             Phase.WAIT_READY -> "${photos.size}/$target — attente du Canon et du Live View"
         } + if (active && stopReason != null) " · arrêt demandé" else ""
-        val view = View(active, text, remaining, photos.size)
+        val view = View(active, text, remaining, photos.size, phase, target, id, successful, stopReason != null)
         if (view != lastView) { lastView = view; render(view) }
     }
 }

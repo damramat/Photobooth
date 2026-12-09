@@ -17,7 +17,7 @@ class SessionSequenceTest {
         fun advance(ms: Long) { time += ms; sequence.tick() }
         fun captureOk() { sequence.readiness(false); pending!!(Result.success(File("photo$calls.jpg"))) }
         fun commitOk() { commit!!(Result.success(Unit)) }
-        fun start() { sequence.readiness(true); sequence.start() }
+        fun start(review: Long = 0) { sequence.readiness(true); sequence.start(reviewMillis = review) }
     }
     @Test fun threePhotosOnlyAfterSaveAndReadiness() {
         val h = Harness(); h.start()
@@ -59,5 +59,38 @@ class SessionSequenceTest {
     @Test fun waitForReadyTimesOut() {
         val h=Harness(); h.start(); h.advance(5000); h.captureOk(); h.commitOk(); h.advance(20001)
         assertEquals(1,h.calls); assertFalse(h.sequence.active)
+    }
+    @Test fun guestReviewDoesNotOverlapNextCountdown() {
+        val h = Harness(); h.start(2000); h.advance(5000); h.captureOk(); h.commitOk()
+        assertEquals(SessionSequence.Phase.REVIEW,h.view.phase)
+        assertEquals(null,h.view.countdown)
+        h.sequence.readiness(true); h.advance(1999)
+        assertEquals(SessionSequence.Phase.REVIEW,h.view.phase); assertEquals(1,h.calls)
+        h.advance(1); assertEquals(5,h.view.countdown)
+        h.advance(4999); assertEquals(1,h.calls)
+        h.advance(1); assertEquals(2,h.calls)
+    }
+    @Test fun guestReviewWaitsForCameraIfNotReady() {
+        val h=Harness(); h.start(2000); h.advance(5000); h.captureOk(); h.commitOk(); h.advance(2000)
+        assertEquals(SessionSequence.Phase.WAIT_READY,h.view.phase)
+        h.advance(10000); assertEquals(1,h.calls)
+        h.sequence.readiness(true); assertEquals(5,h.view.countdown)
+    }
+    @Test fun cancellationDuringGuestReviewNeverShootsAgain() {
+        val h=Harness(); h.start(2000); h.advance(5000); h.captureOk(); h.commitOk()
+        h.sequence.stop(); h.sequence.readiness(true); h.advance(30000)
+        assertEquals(1,h.calls); assertFalse(h.sequence.active); assertFalse(h.view.successful)
+    }
+    @Test fun guestSessionCompletesOnlyAfterAllIndexesSaved() {
+        val h=Harness(); h.start(2000)
+        val id=h.view.sessionId
+        repeat(3) { i ->
+            h.advance(5000); h.captureOk(); assertFalse(h.view.successful); h.commitOk()
+            if(i<2) { h.sequence.readiness(true); h.advance(2000) }
+        }
+        assertEquals(SessionSequence.Phase.FINISHED,h.view.phase)
+        assertEquals(true,h.view.successful); assertEquals(id,h.view.sessionId); assertEquals(3,h.view.count)
+        h.sequence.readiness(true); h.sequence.start(reviewMillis=2000)
+        assertEquals(false,id==h.view.sessionId); assertEquals(false,h.view.successful)
     }
 }
