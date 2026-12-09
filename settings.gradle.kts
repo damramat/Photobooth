@@ -19,8 +19,13 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven {
+            url = uri("https://jitpack.io")
+            content { includeGroup("com.github.ReemMousaES") }
+        }
     }
 }
 
 rootProject.name = "Photobooth"
 include(":app")
+

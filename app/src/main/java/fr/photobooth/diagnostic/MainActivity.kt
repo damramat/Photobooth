@@ -1,288 +1,166 @@
 package fr.photobooth.diagnostic
 
 import android.app.Activity
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
-import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import fr.photobooth.diagnostic.camera.CanonEngine
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Executors
 
-/** V0.1: USB discovery, temporary permission, open and release PTP interface. No PTP commands. */
+/** Development console, not the final guest-facing UI. */
 class MainActivity : Activity() {
-    private lateinit var usb: UsbManager
+    private lateinit var engine: CanonEngine
     private lateinit var status: TextView
-    private lateinit var details: TextView
+    private lateinit var metrics: TextView
+    private lateinit var preview: ImageView
+    private lateinit var photo: ImageView
+    private lateinit var photoLabel: TextView
     private lateinit var history: TextView
-    private lateinit var permissionButton: Button
-    private lateinit var testButton: Button
-    private val worker = Executors.newSingleThreadExecutor()
-    private val log = mutableListOf<String>()
-    private var pendingDevice: String? = null
-    private var testing = false
-    private var permissionRegistered = false
-    private var detachRegistered = false
-    private val permissionAction get() = "$packageName.USB_PERMISSION"
-
+    private lateinit var historyScroll: ScrollView
+    private lateinit var capture: Button
+    private lateinit var live: Button
+    private var alive = true
+    private val lines = ArrayDeque<String>()
+    private val clock = SimpleDateFormat("HH:mm:ss.SSS", Locale.FRANCE)
     private val permissionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action != permissionAction) return
-            val name = pendingDevice
-            pendingDevice = null
-            val device = name?.let { usb.deviceList[it] }
-            // Read actual permission from UsbManager, even if the PendingIntent has no extras.
-            when {
-                device == null -> append("Autorisation : périphérique absent ou débranché.")
-                usb.hasPermission(device) -> append("Autorisation USB accordée.")
-                else -> append("Autorisation USB non accordée.")
-            }
-            refresh()
+            if (intent.action == engine.permissionAction) engine.permissionResult(intent.getIntExtra("requestId",-1))
         }
     }
-
-    private val detachReceiver = object : BroadcastReceiver() {
+    private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED) {
-                val pending = pendingDevice
-                if (pending != null && !usb.deviceList.containsKey(pending)) {
-                    pendingDevice = null
-                }
-                append("Déconnexion USB signalée par Android.")
-                refresh()
+            @Suppress("DEPRECATION")
+            val device = if (Build.VERSION.SDK_INT >= 33) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE,UsbDevice::class.java)
+                else intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+            if (device != null && device.vendorId != 0x04A9) return
+            when(intent.action) {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> engine.attached()
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> engine.detached(device?.deviceName)
             }
         }
     }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        usb = getSystemService(Context.USB_SERVICE) as UsbManager
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         buildUi()
-        if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(permissionReceiver, IntentFilter(permissionAction), Context.RECEIVER_NOT_EXPORTED)
-            registerReceiver(detachReceiver, IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED), Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            @Suppress("DEPRECATION")
-            registerReceiver(permissionReceiver, IntentFilter(permissionAction))
-            @Suppress("DEPRECATION")
-            registerReceiver(detachReceiver, IntentFilter(UsbManager.ACTION_USB_DEVICE_DETACHED))
+        engine = CanonEngine(this,object : CanonEngine.Ui {
+            override fun state(text: String, canCapture: Boolean, canToggle: Boolean, liveWanted: Boolean) = onUi {
+                status.text = text; capture.isEnabled = canCapture; live.isEnabled = canToggle
+                live.text = if(liveWanted) "Arrêter Live View" else "Démarrer Live View"
+            }
+            override fun log(text: String) = onUi { append(text) }
+            override fun frame(bitmap: Bitmap?, done: () -> Unit) {
+                runOnUiThread {
+                    try { if(alive) preview.setImageBitmap(bitmap) } finally { done() }
+                }
+            }
+            override fun stats(text: String) = onUi { metrics.text = text }
+            override fun photo(bitmap: Bitmap, label: String) = onUi { photo.setImageBitmap(bitmap); photoLabel.text = label }
+        })
+        registerPrivate(permissionReceiver, IntentFilter(engine.permissionAction))
+        registerPrivate(usbReceiver, IntentFilter().apply {
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED); addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+        })
+        capture.setOnClickListener { engine.capture() }
+        live.setOnClickListener { engine.toggleLive() }
+        append("Photobooth 0.2.1 · ES PTP Camera 1.0.3 · diagnostic")
+        engine.start()
+    }
+    private fun onUi(block: () -> Unit) { runOnUiThread { if(alive) block() } }
+    private fun registerPrivate(receiver: BroadcastReceiver, filter: IntentFilter) {
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(receiver,filter,Context.RECEIVER_NOT_EXPORTED)
+        else @Suppress("DEPRECATION") registerReceiver(receiver,filter)
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent); setIntent(intent)
+        if (intent.action == UsbManager.ACTION_USB_DEVICE_ATTACHED && ::engine.isInitialized) engine.attached()
+    }
+    private fun dp(value: Int) = (value*resources.displayMetrics.density+0.5f).toInt()
+    private fun text(value: String, size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+        text = value; textSize = size; setTextColor(color); setPadding(dp(6),dp(3),dp(6),dp(3))
+    }
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(17,24,39))
         }
-        permissionRegistered = true
-        detachRegistered = true
-        append("Diagnostic V0.1 démarré. Aucun ordre de prise de vue envoyé.")
-        refresh()
+        // Respect navigation/status bar insets even with target SDK 37.
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if(Build.VERSION.SDK_INT>=30) {
+                val bars=insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(bars.left+dp(8),bars.top+dp(6),bars.right+dp(8),bars.bottom+dp(6))
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(insets.systemWindowInsetLeft+dp(8),insets.systemWindowInsetTop+dp(6),insets.systemWindowInsetRight+dp(8),insets.systemWindowInsetBottom+dp(6))
+            }
+            insets
+        }
+        root.addView(text("PHOTOBOOTH V0.2.1 — Canon USB / PTP",20f))
+        status = text("Recherche du Canon…",16f,Color.rgb(145,220,180)); root.addView(status)
+        metrics = text("Statistiques en attente",12f,Color.LTGRAY); root.addView(metrics)
+        val controls=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER_VERTICAL }
+        fun button(label:String) = Button(this).apply { text=label; isAllCaps=false; textSize=13f }
+        capture=button("Prendre une photo").apply { isEnabled=false }
+        live=button("Arrêter Live View").apply { isEnabled=false }
+        val reconnect=button("Reconnecter")
+        for(b in listOf(capture,live,reconnect)) controls.addView(b,LinearLayout.LayoutParams(0,dp(54),1f))
+        reconnect.setOnClickListener { engine.reconnect() }; root.addView(controls)
+        val images=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+        fun image() = ImageView(this).apply { scaleType=ImageView.ScaleType.FIT_CENTER; setBackgroundColor(Color.BLACK) }
+        val lv=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        lv.addView(text("Live View",14f)); preview=image(); preview.contentDescription="Aperçu en direct"
+        lv.addView(preview,LinearLayout.LayoutParams(-1,0,1f))
+        val result=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL }
+        result.addView(text("Dernière photo (aperçu de diagnostic)",14f)); photo=image(); photo.contentDescription="Dernière photo reçue"
+        result.addView(photo,LinearLayout.LayoutParams(-1,0,1f))
+        photoLabel=text("Aucune photo reçue",12f); photoLabel.maxLines=2; result.addView(photoLabel)
+        images.addView(lv,LinearLayout.LayoutParams(0,-1,2f)); images.addView(result,LinearLayout.LayoutParams(0,-1,1f).apply { leftMargin=dp(6) })
+        root.addView(images,LinearLayout.LayoutParams(-1,0,1f))
+        val logHeader=LinearLayout(this).apply { gravity=Gravity.CENTER_VERTICAL }
+        logHeader.addView(text("Journal technique",14f),LinearLayout.LayoutParams(0,-2,1f))
+        val copy=button("Copier le rapport")
+        logHeader.addView(copy); root.addView(logHeader)
+        history=text("",11f,Color.LTGRAY).apply { typeface=android.graphics.Typeface.MONOSPACE; setTextIsSelectable(true) }
+        historyScroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(9,15,28)); addView(history) }
+        root.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
+        copy.setOnClickListener {
+            val report="Photobooth V0.2.1 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
+            Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
+        }
+        setContentView(root); root.requestApplyInsets()
     }
-
-    override fun onResume() {
-        super.onResume()
-        if (::usb.isInitialized && ::details.isInitialized) refresh()
+    private fun append(message: String) {
+        lines.addLast("${clock.format(Date())} $message")
+        while(lines.size>250) lines.removeFirst()
+        history.text=lines.joinToString("\n")
+        historyScroll.post { if(alive) historyScroll.fullScroll(ScrollView.FOCUS_DOWN) }
     }
-
     override fun onDestroy() {
-        if (permissionRegistered) unregisterReceiver(permissionReceiver)
-        if (detachRegistered) unregisterReceiver(detachReceiver)
-        worker.shutdownNow()
+        alive=false
+        if(::engine.isInitialized) {
+            unregisterReceiver(permissionReceiver); unregisterReceiver(usbReceiver); engine.close()
+        }
         super.onDestroy()
     }
-
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
-
-    private fun buildUi() {
-        val scroll = ScrollView(this).apply { isFillViewport = true; setBackgroundColor(Color.rgb(17, 24, 39)) }
-        val body = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(18), dp(22), dp(22))
-        }
-        scroll.addView(body)
-        if (Build.VERSION.SDK_INT >= 30) {
-            scroll.setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
-        }
-        fun text(value: String, size: Float, color: Int = Color.WHITE): TextView = TextView(this).apply {
-            this.text = value
-            textSize = size
-            setTextColor(color)
-            setPadding(0, dp(7), 0, dp(7))
-            body.addView(this)
-        }
-        fun button(label: String, action: () -> Unit): Button = Button(this).apply {
-            text = label
-            isAllCaps = false
-            setOnClickListener { action() }
-            body.addView(this, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-        }
-        text("PHOTOBOOTH · V0.1", 14f, Color.rgb(147, 197, 253))
-        text("Diagnostic USB Canon", 28f)
-        text("Branche le Canon allumé au hub, puis actualise.", 16f)
-        status = text("Initialisation…", 19f)
-        button("Actualiser les périphériques") { append("Actualisation manuelle."); refresh() }
-        permissionButton = button("Autoriser l'accès au Canon") { requestCanonPermission() }
-        testButton = button("Tester l'ouverture USB / interface PTP") { testConnection() }
-        button("Copier le rapport complet") {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("Photobooth V0.1", "${status.text}\n\n${details.text}\n\n${history.text}"))
-            Toast.makeText(this, "Rapport copié", Toast.LENGTH_SHORT).show()
-        }
-        text("Périphériques et interfaces", 21f)
-        details = text("", 14f, Color.rgb(226, 232, 240)).apply {
-            typeface = android.graphics.Typeface.MONOSPACE
-            setTextIsSelectable(true)
-        }
-        text("Journal des tests", 21f)
-        history = text("", 14f, Color.rgb(203, 213, 225)).apply { setTextIsSelectable(true) }
-        setContentView(scroll)
-        scroll.requestApplyInsets()
-    }
-
-    private fun devices(): List<UsbDevice> = usb.deviceList.values.sortedWith(compareBy({ it.vendorId }, { it.productId }, { it.deviceName }))
-    private fun canon(): UsbDevice? = devices().firstOrNull { it.vendorId == CANON_VID }
-    private fun hex(value: Int, digits: Int = 4) = String.format(Locale.ROOT, "0x%0${digits}X", value)
-    private fun append(message: String) {
-        val time = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date())
-        log.add("[$time] $message")
-        if (log.size > 200) log.removeAt(0)
-        if (::history.isInitialized) history.text = log.joinToString("\n")
-    }
-
-    private fun refresh() {
-        val devices = devices()
-        val camera = devices.firstOrNull { it.vendorId == CANON_VID }
-        val allowed = camera?.let { usb.hasPermission(it) } == true
-        val host = packageManager.hasSystemFeature(PackageManager.FEATURE_USB_HOST)
-        status.text = when {
-            !host -> "Android ne déclare pas USB Host."
-            camera == null -> "Aucun Canon détecté (${devices.size} périphérique(s) USB)."
-            !allowed -> "Canon détecté · autorisation requise"
-            else -> "Canon détecté · accès USB autorisé"
-        }
-        status.setTextColor(if (camera != null && allowed) Color.rgb(134, 239, 172) else Color.rgb(253, 224, 153))
-        permissionButton.isEnabled = camera != null && !allowed && pendingDevice == null && !testing
-        testButton.isEnabled = camera != null && allowed && !testing && pendingDevice == null
-        details.text = buildString {
-            appendLine("Tablette : ${Build.MANUFACTURER} ${Build.MODEL}")
-            appendLine("Android : ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
-            appendLine("USB Host : $host")
-            appendLine("Périphériques USB : ${devices.size}")
-            if (devices.count { it.vendorId == CANON_VID } > 1) appendLine("Plusieurs Canon : premier périphérique sélectionné.")
-            for (device in devices) {
-                appendLine("\n${if (device.vendorId == CANON_VID) "[CANON]" else "[USB]"} ${device.productName ?: "Nom inconnu"}")
-                appendLine("Fabricant : ${device.manufacturerName ?: "inconnu"}")
-                appendLine("VID : ${hex(device.vendorId)} | PID : ${hex(device.productId)}")
-                appendLine("Classe : ${hex(device.deviceClass, 2)}")
-                appendLine("Autorisation : ${usb.hasPermission(device)}")
-                appendLine("Interfaces : ${device.interfaceCount}")
-                for (i in 0 until device.interfaceCount) {
-                    val iface = device.getInterface(i)
-                    appendLine("  Interface ${iface.id} (alt ${iface.alternateSetting})")
-                    appendLine("  Class/Sub/Proto : ${hex(iface.interfaceClass, 2)}/${hex(iface.interfaceSubclass, 2)}/${hex(iface.interfaceProtocol, 2)}")
-                    if (iface.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE) appendLine("  -> Interface image/PTP candidate")
-                    for (j in 0 until iface.endpointCount) {
-                        val ep = iface.getEndpoint(j)
-                        val direction = if (ep.direction == UsbConstants.USB_DIR_IN) "IN" else "OUT"
-                        val type = when (ep.type) {
-                            UsbConstants.USB_ENDPOINT_XFER_BULK -> "BULK"
-                            UsbConstants.USB_ENDPOINT_XFER_INT -> "INTERRUPT"
-                            UsbConstants.USB_ENDPOINT_XFER_CONTROL -> "CONTROL"
-                            UsbConstants.USB_ENDPOINT_XFER_ISOC -> "ISOCHRONOUS"
-                            else -> "UNKNOWN"
-                        }
-                        appendLine("    EP ${hex(ep.address, 2)} $direction $type max=${ep.maxPacketSize}")
-                    }
-                }
-            }
-        }
-    }
-
-    private fun requestCanonPermission() {
-        val device = canon() ?: return
-        if (usb.hasPermission(device)) { refresh(); return }
-        pendingDevice = device.deviceName
-        append("Demande d'autorisation Android pour VID ${hex(device.vendorId)}, PID ${hex(device.productId)}.")
-        try {
-            val intent = Intent(permissionAction).setPackage(packageName)
-            val pi = PendingIntent.getBroadcast(this, 1, intent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            usb.requestPermission(device, pi)
-        } catch (e: Exception) {
-            pendingDevice = null
-            append("Échec de la demande : ${e.javaClass.simpleName}: ${e.message}")
-        }
-        refresh()
-    }
-
-    private fun testConnection() {
-        val device = canon() ?: return
-        if (testing || !usb.hasPermission(device)) { refresh(); return }
-        testing = true
-        append("Test d'ouverture USB (sans transfert ni déclenchement)…")
-        refresh()
-        worker.execute {
-            val messages = mutableListOf<String>()
-            try {
-                val connection = usb.openDevice(device)
-                if (connection == null) {
-                    messages.add("ÉCHEC : UsbManager.openDevice() a renvoyé null.")
-                } else {
-                    try {
-                        messages.add("OK : connexion USB ouverte.")
-                        val ptp = (0 until device.interfaceCount).map { device.getInterface(it) }
-                            .firstOrNull { it.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE && (0 until it.endpointCount).any { j ->
-                                val ep = it.getEndpoint(j); ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_IN
-                            } && (0 until it.endpointCount).any { j ->
-                                val ep = it.getEndpoint(j); ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK && ep.direction == UsbConstants.USB_DIR_OUT
-                            } }
-                        if (ptp == null) {
-                            messages.add("ATTENTION : aucune interface image avec BULK IN et OUT. Examiner le rapport.")
-                        } else {
-                            // Do not forcibly detach a system driver in this initial diagnostic.
-                            val claimed = connection.claimInterface(ptp, false)
-                            if (claimed) {
-                                try {
-                                    messages.add("OK : interface PTP candidate ${ptp.id} réservée.")
-                                } finally {
-                                    val released = connection.releaseInterface(ptp)
-                                    messages.add("Interface libérée : $released")
-                                }
-                            } else {
-                                messages.add("ATTENTION : interface PTP non réservée (peut être utilisée par Android ou une autre app).")
-                            }
-                        }
-                    } finally {
-                        connection.close()
-                        messages.add("Connexion USB fermée.")
-                    }
-                }
-            } catch (e: Exception) {
-                messages.add("ERREUR : ${e.javaClass.simpleName}: ${e.message}")
-            }
-            runOnUiThread {
-                if (!isDestroyed) {
-                    testing = false
-                    messages.forEach { append(it) }
-                    refresh()
-                }
-            }
-        }
-    }
-
-    companion object { private const val CANON_VID = 0x04A9 }
 }

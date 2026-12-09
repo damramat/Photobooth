@@ -12,8 +12,8 @@ android {
         applicationId = "fr.photobooth.diagnostic"
         minSdk = 26
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 3
+        versionName = "0.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -33,6 +33,7 @@ android {
 }
 
 dependencies {
+    implementation("com.github.ReemMousaES:es-ptp-camera:v1.0.3")
     implementation(libs.androidx.activity.ktx)
     implementation(libs.androidx.appcompat)
     implementation(libs.androidx.constraintlayout)
