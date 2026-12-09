@@ -31,6 +31,8 @@ import fr.photobooth.diagnostic.guest.BackdropStyle
 import fr.photobooth.diagnostic.guest.BackdropStore
 import android.widget.AdapterView
 import fr.photobooth.diagnostic.session.MontageStore
+import fr.photobooth.diagnostic.session.MontageSettings
+import fr.photobooth.diagnostic.session.MontageEditor
 import android.widget.Spinner
 import android.widget.ArrayAdapter
 import android.hardware.usb.UsbDevice
@@ -86,6 +88,8 @@ class MainActivity : Activity() {
     private lateinit var sequence: SessionSequence
     private lateinit var guest: GuestScreen
     private lateinit var guestSettings: GuestSettings
+    private var guestMode = GuestMode.CLASSIC
+    private var montageEditor: MontageEditor? = null
     private val backdropBitmaps = mutableMapOf<BackdropPage, Bitmap?>()
     private var backdropBusy = false
     private lateinit var adminRoot: LinearLayout
@@ -214,7 +218,7 @@ class MainActivity : Activity() {
         sessionStop.setOnClickListener { sequence.stop() }
         updateControls()
         sessionHandler.post(sessionTicker)
-        append("Photobooth 0.7 · ES PTP Camera 1.0.3 · invités + administration")
+        append("Photobooth 0.8 · ES PTP Camera 1.0.3 · invités + administration")
         engine.start()
         applyWindowMode()
         // First installation has no default PIN. Owner must set one before guest captures.
@@ -267,7 +271,7 @@ class MainActivity : Activity() {
             insets
         }
         val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        header.addView(text("PHOTOBOOTH V0.7 — Administration",18f), LinearLayout.LayoutParams(0,-2,1f))
+        header.addView(text("PHOTOBOOTH V0.8 — Administration",18f), LinearLayout.LayoutParams(0,-2,1f))
         returnToGuests = Button(this).apply { text = "Mode invités"; isAllCaps = false; setOnClickListener { if (!sequence.active) leaveAdmin() } }
         settingsButton = Button(this).apply { text = "Paramètres"; isAllCaps = false; setOnClickListener { if (!sequence.active) showSettings() } }
         header.addView(settingsButton); header.addView(returnToGuests); root.addView(header)
@@ -320,7 +324,7 @@ class MainActivity : Activity() {
         historyScroll=ScrollView(this).apply { setBackgroundColor(Color.rgb(9,15,28)); addView(history) }
         root.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.7 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.8 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
@@ -338,6 +342,7 @@ class MainActivity : Activity() {
     private fun startGuestSession(mode: GuestMode) {
         if (adminMode || sequence.active || !engineCanCapture || !engineLiveWanted || !guestSettings.hasPin) return
         sessionHandler.removeCallbacks(guestTimeout); guestResultToken++
+        guestMode = mode
         guest.showLive(mode)
         val fast = mode == GuestMode.FAST
         sequence.start(if (fast) guestSettings.fastDelays else guestSettings.classicDelays, reviewMillis = (if (fast) guestSettings.fastReview else guestSettings.classicReview) * 1000L, flash = guestSettings.screenFlash)
@@ -373,20 +378,19 @@ class MainActivity : Activity() {
         guest.showResult(files.size, view.successful, view.resumable)
         armGuestTimeout()
         if (files.isEmpty()) return
-        val title = guestSettings.title
-        val subtitle = guestSettings.subtitle
+        val template = MontageSettings(this).load(guestMode, guestSettings.title, guestSettings.subtitle)
         val id = view.sessionId
         PhotoStore.io.execute {
             val images = files.map { file ->
                 try { store.preview(file) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
             }
             val montage = if (view.successful && images.size == 3 && images.all { it != null }) {
-                try { MontageStore(this).save(id, images.filterNotNull(), title, subtitle) }
+                try { MontageStore(this).save(id, images.filterNotNull(), template) }
                 catch (e: Exception) { onUi { append("Planche non enregistrée : ${e.message}") }; null }
                 catch (_: OutOfMemoryError) { onUi { append("Mémoire insuffisante pour la planche") }; null }
             } else null
             onUi {
-                if (montage != null) append("Planche enregistrée : $id.jpg (1800 × 1200)")
+                if (montage != null) append("Planche enregistrée : $id.jpg (${montage.width} × ${montage.height})")
                 if (!adminMode && token == guestResultToken && guest.page == GuestScreen.Page.RESULT) {
                     if (montage != null) guest.resultMontage(montage) else guest.resultPreviews(images)
                 }
@@ -590,6 +594,10 @@ class MainActivity : Activity() {
             text = "Personnaliser les fonds et prévisualiser"; isAllCaps = false
             setOnClickListener { showBackdropSettings() }
         }
+        val montageButton = Button(this).apply {
+            text = "Personnaliser les planches photo"; isAllCaps = false
+            setOnClickListener { showMontageModes() }
+        }
         val animation = Spinner(this).apply {
             adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, CountdownAnimation.values().map { it.label })
             setSelection(guestSettings.animation.ordinal)
@@ -602,7 +610,7 @@ class MainActivity : Activity() {
             text("Aperçu entre les photos — classique (0 à 10 s)",14f),reviewClassic,
             text("Aperçu entre les photos — rafale (0 à 10 s)",14f),reviewFast,
             text("0 = aucun aperçu intermédiaire. Les résultats restent affichés en fin de séance.",13f),
-            backdropButton,
+            backdropButton, montageButton,
             text("Animation du compte à rebours",14f),animation,flash,
             text("Le flash augmente temporairement la luminosité de l’écran avant le déclenchement.",13f))
         val scroll = ScrollView(this).apply { addView(fields) }
@@ -623,6 +631,21 @@ class MainActivity : Activity() {
             }
         }
         dialog.show()
+    }
+    private fun showMontageModes() {
+        if (!adminMode || sequence.active || montageEditor != null) return
+        AlertDialog.Builder(this).setTitle("Personnaliser les planches")
+            .setItems(arrayOf("Mode classique", "Mode rafale")) { _, index ->
+                val mode = if(index == 0) GuestMode.CLASSIC else GuestMode.FAST
+                val template = MontageSettings(this).load(mode,guestSettings.title,guestSettings.subtitle)
+                val editor = MontageEditor(this,mode,template,launchPicker = {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE); type = "image/*"
+                    }, 320)
+                },closed = { montageEditor = null })
+                montageEditor = editor
+                editor.show()
+            }.setNegativeButton("Fermer",null).show()
     }
     private fun loadBackdrops() {
         PhotoStore.io.execute {
@@ -842,6 +865,10 @@ class MainActivity : Activity() {
     @Deprecated("Uses Android's document picker")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode,resultCode,data)
+        if (requestCode == 320) {
+            montageEditor?.picked(if(resultCode==RESULT_OK) data?.data else null)
+            return
+        }
         if (requestCode in 310..312) {
             val page=BackdropPage.values()[requestCode-310]
             val uri=data?.data
@@ -881,6 +908,7 @@ class MainActivity : Activity() {
     }
     override fun onDestroy() {
         alive=false
+        montageEditor?.dismiss()
         sessionHandler.removeCallbacks(sessionTicker)
         sessionHandler.removeCallbacks(guestTimeout)
         if (::guest.isInitialized) guest.clearMedia()
