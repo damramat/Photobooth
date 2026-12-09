@@ -93,4 +93,44 @@ class SessionSequenceTest {
         h.sequence.readiness(true); h.sequence.start(reviewMillis=2000)
         assertEquals(false,id==h.view.sessionId); assertEquals(false,h.view.successful)
     }
+    @Test fun classicUsesThreeIndependentDelays() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(5,3,3),2000)
+        for ((i,seconds) in listOf(5,3,3).withIndex()) {
+            assertEquals(seconds,h.view.countdown)
+            h.advance(seconds*1000L-1); assertEquals(i,h.calls)
+            h.advance(1); assertEquals(i+1,h.calls)
+            h.captureOk(); h.commitOk()
+            if(i<2) { h.sequence.readiness(true); h.advance(2000) }
+        }
+        assertTrue(h.view.successful)
+    }
+    @Test fun fastZeroDelayWaitsForSaveAndCamera() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(2,0,0))
+        h.advance(1999); assertEquals(0,h.calls); h.advance(1)
+        repeat(3) { i ->
+            assertEquals(i+1,h.calls); h.captureOk()
+            h.advance(3000); assertEquals(i+1,h.calls); h.commitOk()
+            if(i<2) {
+                assertEquals(SessionSequence.Phase.WAIT_READY,h.view.phase)
+                h.advance(1000); assertEquals(i+1,h.calls)
+                h.sequence.readiness(true); assertEquals(null,h.view.countdown)
+                h.advance(0)
+            }
+        }
+        assertTrue(h.view.successful); assertEquals(3,h.calls)
+    }
+    @Test fun cancelZeroDelayBeforeTickDoesNotShoot() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0))
+        h.sequence.stop(); h.advance(100); assertEquals(0,h.calls); assertFalse(h.sequence.active)
+    }
+    @Test fun readinessLostAtZeroDelayDoesNotShoot() {
+        val h=Harness(); h.sequence.readiness(true); h.sequence.start(listOf(0,0,0))
+        h.sequence.readiness(false); h.advance(100); assertEquals(0,h.calls); assertFalse(h.sequence.active)
+    }
+    @Test fun settingsAreSnapshottedForActiveSession() {
+        val h=Harness(); val delays=mutableListOf(2,0,1)
+        h.sequence.readiness(true); h.sequence.start(delays); delays[1]=30
+        h.advance(2000); h.captureOk(); h.commitOk(); h.sequence.readiness(true)
+        assertEquals(null,h.view.countdown); h.advance(0); assertEquals(2,h.calls)
+    }
 }

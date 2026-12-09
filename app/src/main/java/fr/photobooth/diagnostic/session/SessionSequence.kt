@@ -19,7 +19,8 @@ internal class SessionSequence(
     private var ready = false
     private var id = ""
     private var target = 3
-    private var seconds = 5
+    private var delays = listOf(5, 5, 5)
+    private val seconds get() = delays[photos.size.coerceAtMost(delays.lastIndex)]
     private var reviewMillis = 0L
     private var successful = false
     private var deadline = 0L
@@ -37,12 +38,17 @@ internal class SessionSequence(
         publish()
     }
     fun start(count: Int = 3, delaySeconds: Int = 5, reviewMillis: Long = 0) {
+        require(count in 1..4)
+        start(List(count) { delaySeconds }, reviewMillis)
+    }
+
+    fun start(delays: List<Int>, reviewMillis: Long = 0) {
         if (active || !ready) return
-        require(count in 1..4 && delaySeconds in 3..10 && reviewMillis in 0..5000)
+        require(delays.size in 1..4 && delays.all { it in 0..30 } && reviewMillis in 0..5000)
         this.reviewMillis = reviewMillis; successful = false
-        id = UUID.randomUUID().toString(); target = count; seconds = delaySeconds
+        id = UUID.randomUUID().toString(); target = delays.size; this.delays = delays.toList()
         photos.clear(); stopReason = null
-        log("Séance $id : $target photos, compte à rebours ${seconds}s")
+        log("Séance $id : $target photos, comptes à rebours ${delays.joinToString("/")} s")
         countdown()
     }
     private fun countdown() {
@@ -103,7 +109,7 @@ internal class SessionSequence(
         publish()
     }
     private fun publish() {
-        val remaining = if (phase == Phase.COUNTDOWN) ((deadline - now() + 999) / 1000).toInt().coerceIn(1, seconds) else null
+        val remaining = if (phase == Phase.COUNTDOWN && seconds > 0) ((deadline - now() + 999) / 1000).toInt().coerceIn(1, seconds) else null
         val text = when (phase) {
             Phase.IDLE, Phase.FINISHED -> terminal
             Phase.COUNTDOWN -> "Photo ${photos.size+1}/$target — préparez-vous !"
