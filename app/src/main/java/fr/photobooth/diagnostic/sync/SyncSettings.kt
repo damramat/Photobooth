@@ -1,0 +1,30 @@
+package fr.photobooth.diagnostic.sync
+
+import android.content.Context
+import java.util.UUID
+
+internal class SyncSettings(context:Context) {
+    private val prefs=context.applicationContext.getSharedPreferences("sync_v010",Context.MODE_PRIVATE)
+    private val receipts=context.applicationContext.getSharedPreferences("sync_receipts_v010",Context.MODE_PRIVATE)
+    companion object { private val lock=Any() }
+    data class Config(val url:String,val key:String,val enabled:Boolean,val events:Set<String>,val device:String) {
+        fun configured()=url.isNotBlank() && SyncProtocol.validKey(key)
+    }
+    fun get():Config = synchronized(lock) {
+        val device=prefs.getString("device",null) ?: UUID.randomUUID().toString().also { check(prefs.edit().putString("device",it).commit()) }
+        Config(prefs.getString("url","").orEmpty(),prefs.getString("key","").orEmpty(),prefs.getBoolean("enabled",false),prefs.getStringSet("events",emptySet()).orEmpty().toSet(),device)
+    }
+    /** On URL changes, previous opt-ins never implicitly apply to a new destination. */
+    fun save(rawUrl:String,rawKey:String,enabled:Boolean,eventId:String,eventEnabled:Boolean) = synchronized(lock) {
+        val old=get(); val url=if(rawUrl.isBlank()) "" else SyncProtocol.url(rawUrl); val key=rawKey.trim()
+        require(key.isBlank() || SyncProtocol.validKey(key)) { "Clé de 32 à 128 caractères (lettres, chiffres, _ ou -)" }
+        require(!enabled || (url.isNotBlank() && SyncProtocol.validKey(key))) { "Configurez le serveur et sa clé avant d’activer" }
+        require(SyncProtocol.event(eventId))
+        val selected=(if(old.url==url) old.events else emptySet()).toMutableSet()
+        if(eventEnabled) selected.add(eventId) else selected.remove(eventId)
+        check(prefs.edit().putString("url",url).putString("key",key).putBoolean("enabled",enabled).putStringSet("events",selected).commit()) { "Réglages non enregistrés" }
+    }
+    fun sent(c:Config,event:String,id:String)=receipts.getBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),false)
+    fun mark(c:Config,event:String,id:String) { check(receipts.edit().putBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),true).commit()) { "Accusé de réception local non enregistré" } }
+    fun clearReceipts() { check(receipts.edit().clear().commit()) }
+}

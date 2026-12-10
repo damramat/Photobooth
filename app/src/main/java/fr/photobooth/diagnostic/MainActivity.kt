@@ -2,6 +2,8 @@ package fr.photobooth.diagnostic
 
 import android.app.Activity
 import fr.photobooth.diagnostic.admin.AdminUi
+import fr.photobooth.diagnostic.sync.SyncSettings
+import fr.photobooth.diagnostic.sync.SyncWorker
 import fr.photobooth.diagnostic.event.EventStore
 import fr.photobooth.diagnostic.event.EventProfile
 import fr.photobooth.diagnostic.event.EventArchive
@@ -93,6 +95,9 @@ class MainActivity : Activity() {
     private lateinit var guest: GuestScreen
     private lateinit var guestSettings: GuestSettings
     private lateinit var events: EventStore
+    private lateinit var syncSettings: SyncSettings
+    private lateinit var syncWorker: SyncWorker
+    private var syncStatus: TextView? = null
     private lateinit var activeEvent: EventStore.Event
     private lateinit var eventLabel: TextView
     private var allGallery = true
@@ -170,6 +175,8 @@ class MainActivity : Activity() {
         store = PhotoStore(this)
         exportFile = savedInstanceState?.getString("exportFile")?.let { File(it) }
         events = EventStore(this); activeEvent = events.active()
+        syncSettings = SyncSettings(this)
+        syncWorker = SyncWorker(this,syncSettings) { state -> onUi { if(adminPage=="sync") syncStatus?.text=formatSync(state) } }
         guestSettings = GuestSettings(this, activeEvent.id)
         exportEventId = savedInstanceState?.getString("exportEventId")
         canonDetected = hasCanonUsb()
@@ -243,11 +250,13 @@ class MainActivity : Activity() {
         append("Photobooth 0.9 · ES PTP Camera 1.0.3 · invités + administration")
         engine.start()
         applyWindowMode()
+        syncWorker.start()
         // First installation has no default PIN. Owner must set one before guest captures.
         if (!guestSettings.hasPin) shell.post { if (alive && !isFinishing && !guestSettings.hasPin) requestAdmin() }
     }
     private fun updateControls() {
         val active = sequence.active
+        if (::syncWorker.isInitialized) syncWorker.pauseForCapture(active || exportingEvent)
         capture.isEnabled = engineCanCapture && !active && !exportingEvent
         live.isEnabled = engineCanToggle && !active
         reconnect.isEnabled = !active
@@ -295,7 +304,7 @@ class MainActivity : Activity() {
             insets
         }
         val header = adminUi.row()
-        val headerTitle=adminUi.header("Photobooth", "Administration · V0.9")
+        val headerTitle=adminUi.header("Photobooth", "Administration · V0.10")
         eventLabel=adminUi.label("Événement : ${activeEvent.name}",13f,adminUi.accent)
         adminUi.add(headerTitle,eventLabel,3)
         header.addView(headerTitle, LinearLayout.LayoutParams(0,-2,1f))
@@ -312,6 +321,7 @@ class MainActivity : Activity() {
         item("backgrounds","Fonds interface") { showBackdropSettings() }
         item("montages","Modèles de planche") { showMontageModes() }
         item("gallery","Galerie") { showGallery() }
+        item("sync","Synchronisation") { showSyncSettings() }
         item("security","Sécurité / PIN") { showSecurity() }
         adminBody=FrameLayout(this)
         val horizontal = resources.configuration.screenWidthDp >= 700
@@ -375,7 +385,7 @@ class MainActivity : Activity() {
         historyScroll=ScrollView(this).apply { background=adminUi.rounded(0xff0d131b.toInt()); addView(history) }
         console.addView(historyScroll,LinearLayout.LayoutParams(-1,dp(120)))
         copy.setOnClickListener {
-            val report="Photobooth V0.9 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
+            val report="Photobooth V0.10 | Android ${Build.VERSION.RELEASE} | ${Build.MODEL}\n${status.text}\n${metrics.text}\n${lines.joinToString("\n")}" 
             (getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Photobooth diagnostic",report))
             Toast.makeText(this,"Rapport copié",Toast.LENGTH_SHORT).show()
         }
@@ -396,6 +406,7 @@ class MainActivity : Activity() {
         settingsDraftDirty=null
         currentFocus?.let { (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(it.windowToken,0); it.clearFocus() }
         adminPage=id
+        if(id!="sync") syncStatus=null
         adminBody.removeAllViews()
         adminBody.addView(view,FrameLayout.LayoutParams(-1,-1))
         navigation.forEach { (key,b) ->
@@ -412,6 +423,52 @@ class MainActivity : Activity() {
             .setMessage("Quitter cette page sans appliquer les modifications ?").setNegativeButton("Rester",null)
             .setPositiveButton("Abandonner") { _,_->action() }.show()
         else action()
+    }
+    private fun formatSync(s:SyncWorker.State):String = "${s.message}\n${s.pending} en attente · ${s.sent} confirmées · ${s.incomplete} incomplètes ou sans planche (non envoyées)"
+    private fun showSyncSettings() {
+        val saved=syncSettings.get()
+        val eventId=activeEvent.id
+        val body=adminUi.column(16)
+        body.addView(adminUi.header("Synchronisation", "Le photobooth reste utilisable sans Internet. Les originaux ne sont jamais supprimés après envoi."))
+        val stateCard=adminUi.card("État des événements autorisés")
+        syncStatus=adminUi.label(formatSync(syncWorker.state),15f,adminUi.accent)
+        stateCard.addView(syncStatus!!)
+        adminUi.add(stateCard,adminUi.button("Relancer maintenant") { syncWorker.wake() })
+        adminUi.add(body,stateCard,12)
+        val card=adminUi.card("Connexion au VPS", "Adresse HTTPS sans chemin, avec un certificat reconnu par Android.")
+        val url=EditText(this).apply { setSingleLine(true); inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI; hint="https://photos.exemple.fr"; setText(saved.url) }
+        val key=EditText(this).apply { setSingleLine(true); inputType=InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD; hint="Clé API du serveur"; setText(saved.key) }
+        adminUi.add(card,adminUi.label("Adresse du serveur",13f,adminUi.muted)); adminUi.add(card,url)
+        adminUi.add(card,adminUi.label("Clé API (différente du PIN)",13f,adminUi.muted)); adminUi.add(card,key)
+        val enabled=CheckBox(this).apply { text="Activer les envois automatiques"; isChecked=saved.enabled }
+        val event=CheckBox(this).apply { text="Autoriser l’événement : ${activeEvent.name}"; isChecked=eventId in saved.events }
+        adminUi.add(card,enabled); adminUi.add(card,event)
+        adminUi.add(card,adminUi.label("Attention : toutes les séances complètes déjà enregistrées de cet événement seront éligibles. Pour autoriser un autre événement, activez-le puis revenez ici.",13f,adminUi.muted))
+        fun save() {
+            val result=runCatching { syncSettings.save(url.text.toString(),key.text.toString(),enabled.isChecked,eventId,event.isChecked) }
+            if(result.isSuccess) { Toast.makeText(this,"Réglages enregistrés",Toast.LENGTH_SHORT).show(); syncWorker.wake(); showSyncSettings() }
+            else Toast.makeText(this,result.exceptionOrNull()?.message ?: "Réglages invalides",Toast.LENGTH_LONG).show()
+        }
+        adminUi.add(card,adminUi.button("Enregistrer",true) {
+            val changed=runCatching { if(url.text.isBlank()) "" else fr.photobooth.diagnostic.sync.SyncProtocol.url(url.text.toString()) }.getOrNull()!=saved.url
+            if((enabled.isChecked && event.isChecked && (!saved.enabled || eventId !in saved.events || changed)) || (changed && saved.events.isNotEmpty())) {
+                AlertDialog.Builder(this).setTitle("Confirmer la destination et les envois")
+                    .setMessage("Les séances complètes autorisées pourront être transférées. Un changement d’adresse retire les autres autorisations. Aucun JPEG local ne sera effacé.")
+                    .setNegativeButton("Annuler",null).setPositiveButton("Confirmer") { _,_->save() }.show()
+            } else save()
+        })
+        adminUi.add(card,adminUi.button("Tester la connexion enregistrée") {
+            Toast.makeText(this,"Test HTTPS en cours",Toast.LENGTH_SHORT).show()
+            syncWorker.test { message -> onUi { Toast.makeText(this,message,Toast.LENGTH_LONG).show() } }
+        })
+        adminUi.add(body,card,12)
+        val recovery=adminUi.card("Maintenance", "Si le serveur est restauré ou réinstallé, revérifiez les accusés de réception locaux.")
+        adminUi.add(recovery,adminUi.button("Revérifier toutes les séances") {
+            AlertDialog.Builder(this).setTitle("Réinitialiser les accusés locaux ?").setMessage("Les fichiers ne seront pas supprimés. Les séances autorisées seront vérifiées à nouveau sur le serveur.")
+                .setNegativeButton("Annuler",null).setPositiveButton("Revérifier") { _,_-> syncWorker.resetReceipts { msg -> onUi { Toast.makeText(this,msg,Toast.LENGTH_LONG).show() } } }.show()
+        }); adminUi.add(body,recovery,12)
+        showAdminPage("sync",adminUi.scroll(body))
+        settingsDraftDirty={ url.text.toString()!=saved.url || key.text.toString()!=saved.key || enabled.isChecked!=saved.enabled || event.isChecked!=(eventId in saved.events) }
     }
     private fun showEvents() {
         if(!adminMode || sequence.active) return
@@ -1164,6 +1221,7 @@ class MainActivity : Activity() {
         if(::engine.isInitialized) {
             unregisterReceiver(permissionReceiver); unregisterReceiver(usbReceiver); engine.close()
         }
+        if (::syncWorker.isInitialized) syncWorker.close()
         super.onDestroy()
     }
 }

@@ -1,0 +1,49 @@
+package fr.photobooth.diagnostic.sync
+
+import java.io.File
+import java.io.IOException
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+
+/** Standard HTTPS validation; redirects disabled so credentials cannot be forwarded. */
+internal class SyncHttp(private val url:String,private val key:String,private val watchdog:ScheduledExecutorService) {
+    data class Reply(val status:Int,val sha:String?,val bytes:String?,val protocol:String?)
+    class Failure(val status:Int):IOException("HTTP $status")
+    fun request(method:String,path:String,type:String?=null,length:Long?=null,sha:String?=null,write:((OutputStream)->Unit)?=null):Reply {
+        check(!Thread.currentThread().isInterrupted)
+        require(path.startsWith("/api/v1/") && !path.contains(".."))
+        val connection=java.net.URI(url+path).toURL().openConnection() as HttpURLConnection
+        connection.requestMethod=method; connection.instanceFollowRedirects=false; connection.connectTimeout=10000; connection.readTimeout=20000
+        connection.setRequestProperty("Authorization","Bearer $key"); connection.setRequestProperty("Accept","application/json")
+        if(type!=null) connection.setRequestProperty("Content-Type",type)
+        if(sha!=null) connection.setRequestProperty("X-Content-SHA256",sha)
+        if(write!=null) { connection.doOutput=true; connection.setFixedLengthStreamingMode(requireNotNull(length)) }
+        val deadline=watchdog.schedule({ connection.disconnect() },120,TimeUnit.SECONDS)
+        try {
+            if(write!=null) connection.outputStream.use(write)
+            val status=connection.responseCode
+            val reply=Reply(status,connection.getHeaderField("X-Content-SHA256"),connection.getHeaderField("X-Asset-Length"),connection.getHeaderField("X-Photobooth-Protocol"))
+            // No response body is needed, and error bodies never reach UI/logs.
+            if(status>=400) connection.errorStream?.close() else connection.inputStream?.close()
+            if(status in 200..299 && reply.protocol!="1") throw IOException("Unexpected protocol")
+            return reply
+        } finally { deadline.cancel(false); connection.disconnect() }
+    }
+    fun health() { val r=request("GET","/api/v1/health"); if(r.status!=200) throw Failure(r.status) }
+    fun put(path:String,file:File,sha:String) {
+        val info=request("HEAD",path)
+        if(info.status==200) {
+            if(info.sha!=sha || info.bytes!=file.length().toString()) throw Failure(409)
+            return
+        }
+        if(info.status!=404) throw Failure(info.status)
+        val r=request("PUT",path,"image/jpeg",file.length(),sha) { out -> file.inputStream().use { input -> input.copyTo(out,65536) } }
+        if(r.status!=204) throw Failure(r.status)
+    }
+    fun complete(path:String,json:ByteArray) {
+        val r=request("POST",path,"application/json",json.size.toLong()) { it.write(json) }
+        if(r.status!=204) throw Failure(r.status)
+    }
+}
