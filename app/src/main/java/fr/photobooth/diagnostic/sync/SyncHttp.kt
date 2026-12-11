@@ -9,8 +9,9 @@ import java.util.concurrent.TimeUnit
 
 /** Standard HTTPS validation; redirects disabled so credentials cannot be forwarded. */
 internal class SyncHttp(private val url:String,private val key:String,private val watchdog:ScheduledExecutorService) {
-    data class Reply(val status:Int,val sha:String?,val bytes:String?,val protocol:String?)
+    data class Reply(val status:Int,val sha:String?,val bytes:String?,val protocol:String?,val sharing:String?=null)
     class Failure(val status:Int):IOException("HTTP $status")
+    class UnsupportedShare:IOException("Serveur V0.11 requis")
     fun request(method:String,path:String,type:String?=null,length:Long?=null,sha:String?=null,write:((OutputStream)->Unit)?=null):Reply {
         check(!Thread.currentThread().isInterrupted)
         require(path.startsWith("/api/v1/") && !path.contains(".."))
@@ -24,14 +25,14 @@ internal class SyncHttp(private val url:String,private val key:String,private va
         try {
             if(write!=null) connection.outputStream.use(write)
             val status=connection.responseCode
-            val reply=Reply(status,connection.getHeaderField("X-Content-SHA256"),connection.getHeaderField("X-Asset-Length"),connection.getHeaderField("X-Photobooth-Protocol"))
+            val reply=Reply(status,connection.getHeaderField("X-Content-SHA256"),connection.getHeaderField("X-Asset-Length"),connection.getHeaderField("X-Photobooth-Protocol"),connection.getHeaderField("X-Photobooth-Share"))
             // No response body is needed, and error bodies never reach UI/logs.
             if(status>=400) connection.errorStream?.close() else connection.inputStream?.close()
             if(status in 200..299 && reply.protocol!="1") throw IOException("Unexpected protocol")
             return reply
         } finally { deadline.cancel(false); connection.disconnect() }
     }
-    fun health() { val r=request("GET","/api/v1/health"); if(r.status!=200) throw Failure(r.status) }
+    fun health() { val r=request("GET","/api/v1/health"); if(r.status!=200) throw Failure(r.status); if(r.sharing!="1") throw UnsupportedShare() }
     fun put(path:String,file:File,sha:String) {
         val info=request("HEAD",path)
         if(info.status==200) {
@@ -45,5 +46,6 @@ internal class SyncHttp(private val url:String,private val key:String,private va
     fun complete(path:String,json:ByteArray) {
         val r=request("POST",path,"application/json",json.size.toLong()) { it.write(json) }
         if(r.status!=204) throw Failure(r.status)
+        if(r.sharing!="1") throw UnsupportedShare()
     }
 }

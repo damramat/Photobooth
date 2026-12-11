@@ -70,6 +70,17 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private val retry = action("Recommencer", false) { if (resumeResult) resume() else start(mode) }
     private val homeButton = action("Terminer", true, home)
     private val montage = ReviewPhotoView(context).apply { contentDescription = "Planche de trois photos"; visibility = GONE; rotation = -1.5f }
+    private val qrImage = ImageView(context).apply {
+        scaleType=ImageView.ScaleType.FIT_CENTER; contentDescription="QR code privé de cette séance"
+    }
+    private val qrPanel = LinearLayout(context).apply {
+        orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER; visibility=GONE
+        setPadding(dp(10),dp(10),dp(10),dp(10)); background=rounded(Color.rgb(250,248,241),12)
+        addView(label("Scannez vos photos",17f,dark,true),LinearLayout.LayoutParams(-1,-2))
+        addView(qrImage,LinearLayout.LayoutParams(-1,0,1f))
+        addView(label("Lien valable après la séance. Si l’envoi est en cours, réessayez plus tard.",13f,dark),LinearLayout.LayoutParams(-1,-2))
+    }
+    private val deliveryRow = LinearLayout(context).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER }
     private var ready = false
     private var adminConfigured = false
     private var reviewBitmap: Bitmap? = null
@@ -133,7 +144,9 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         val resultContent = FrameLayout(context)
         resultContent.addView(resultImages, LayoutParams(-1,-1))
         resultContent.addView(montage, LayoutParams(-2,-2,Gravity.CENTER).apply { setMargins(dp(24),dp(12),dp(24),dp(12)) })
-        resultPanel.addView(resultContent, LinearLayout.LayoutParams(-1,0,1f).apply { topMargin = dp(8); bottomMargin = dp(8) })
+        deliveryRow.addView(resultContent,LinearLayout.LayoutParams(0,-1,1f))
+        deliveryRow.addView(qrPanel,LinearLayout.LayoutParams(0,-1,0.65f).apply { leftMargin=dp(12) })
+        resultPanel.addView(deliveryRow, LinearLayout.LayoutParams(-1,0,1f).apply { topMargin = dp(8); bottomMargin = dp(8) })
         resultPanel.addView(resultNote, LinearLayout.LayoutParams(-2,-2))
         val buttons = LinearLayout(context).apply { gravity = Gravity.CENTER; orientation = LinearLayout.HORIZONTAL }
         buttons.addView(retry, LinearLayout.LayoutParams(0,dp(62),1f).apply { rightMargin = dp(8) })
@@ -291,6 +304,10 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         resultMessage.text = "Merci d’avoir posé !"
         resultNote.text = "Planche enregistrée · 3 photos originales conservées"
     }
+    fun resultShare(qr:Bitmap?) {
+        if(page!=Page.RESULT) return
+        qrImage.setImageBitmap(qr); qrPanel.visibility=if(qr==null) GONE else VISIBLE
+    }
     private fun beginFlash(id: String, index: Int) {
         if (flashRunning) return
         exposureDone = false; flashRunning = true; val token = ++flashEpoch
@@ -320,6 +337,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         countdownTone?.stopTone()
         reviewing = false; reviewPanel.visibility = GONE; reviewImage.animate().cancel()
         renderDigit(null); montage.setImageDrawable(null); montage.visibility = GONE
+        qrImage.setImageDrawable(null); qrPanel.visibility=GONE
         liveImage.setImageDrawable(null); reviewImage.setImageDrawable(null); reviewBitmap = null
         resultSlots.forEach { it.setImageDrawable(null) }; resultSlots = emptyList(); resultImages.removeAllViews()
     }

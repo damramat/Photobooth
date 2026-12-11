@@ -58,6 +58,7 @@ internal class SyncWorker(context:Context,private val settings:SyncSettings,priv
         val http=SyncHttp(c.url,c.key,watchdog)
         val base=SyncProtocol.path(c.device,r.eventId,r.id)
         try {
+            http.health()
             val assets=JSONArray()
             for((i,file) in job.files.withIndex()) {
                 if(!current(c,r.eventId)) return
@@ -69,7 +70,7 @@ internal class SyncWorker(context:Context,private val settings:SyncSettings,priv
             }
             if(!current(c,r.eventId)) return
             val eventName=events.all().firstOrNull { it.id==r.eventId }?.name ?: r.eventId
-            http.complete("$base/complete",JSONObject().put("eventName",eventName).put("assets",assets).toString().toByteArray(Charsets.UTF_8))
+            http.complete("$base/complete",JSONObject().put("eventName",eventName).put("assets",assets).put("shareHash",ShareLink.hash(settings.shareToken(c,r.eventId,r.id))).toString().toByteArray(Charsets.UTF_8))
             settings.mark(c,r.eventId,r.id); retries.remove(r.id)
             publish(State("Séance confirmée par le serveur",waiting.size-1,sent+1,incomplete))
         } catch(e:Exception) {
@@ -82,6 +83,7 @@ internal class SyncWorker(context:Context,private val settings:SyncSettings,priv
         }
     }
     private fun describe(e:Throwable):String = when(e) {
+        is SyncHttp.UnsupportedShare -> "Mettre à jour le serveur vers V0.11"
         is SyncHttp.Failure -> when(e.status) { 401,403 -> "Clé API refusée"; 409 -> "Conflit de fichier : aucun écrasement"; 413 -> "Fichier trop volumineux"; 422 -> "Contrôle du JPEG refusé"; else -> "Serveur HTTP ${e.status}" }
         is javax.net.ssl.SSLException -> "Certificat HTTPS ou connexion TLS invalide"
         is java.net.UnknownHostException -> "Serveur inaccessible (DNS)"

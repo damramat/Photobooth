@@ -443,7 +443,7 @@ class MainActivity : Activity() {
         val enabled=CheckBox(this).apply { text="Activer les envois automatiques"; isChecked=saved.enabled }
         val event=CheckBox(this).apply { text="Autoriser l’événement : ${activeEvent.name}"; isChecked=eventId in saved.events }
         adminUi.add(card,enabled); adminUi.add(card,event)
-        adminUi.add(card,adminUi.label("Attention : toutes les séances complètes déjà enregistrées de cet événement seront éligibles. Pour autoriser un autre événement, activez-le puis revenez ici.",13f,adminUi.muted))
+        adminUi.add(card,adminUi.label("Attention : toutes les séances complètes déjà enregistrées de cet événement seront éligibles et disposeront d’un lien privé de partage. Pour autoriser un autre événement, activez-le puis revenez ici.",13f,adminUi.muted))
         fun save() {
             val result=runCatching { syncSettings.save(url.text.toString(),key.text.toString(),enabled.isChecked,eventId,event.isChecked) }
             if(result.isSuccess) { Toast.makeText(this,"Réglages enregistrés",Toast.LENGTH_SHORT).show(); syncWorker.wake(); showSyncSettings() }
@@ -544,6 +544,16 @@ class MainActivity : Activity() {
                     } }
                     adminUi.add(card,row)
                     montage?.let { file -> adminUi.add(card,adminUi.button("Voir / exporter la planche",true) { showStoredPhoto(file,true,back={showEventSessions(id,page)}) }) }
+                    if(montage!=null && record.photos.size==3) adminUi.add(card,adminUi.button("Copier le lien privé") {
+                        val link=runCatching { syncSettings.shareUrl(syncSettings.get(),record.eventId,record.id) }.getOrNull()
+                        if(link==null) Toast.makeText(this,"Partage non autorisé pour cet événement",Toast.LENGTH_LONG).show()
+                        else {
+                            val clip=android.content.ClipData.newPlainText("Lien privé Photobooth",link)
+                            clip.description.extras=android.os.PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE",true) }
+                            (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(clip)
+                            Toast.makeText(this,"Lien copié (privé)",Toast.LENGTH_SHORT).show()
+                        }
+                    })
                     adminUi.add(list,card,8)
                 }
                 adminUi.pair(footer,adminUi.button("Précédent") { showEventSessions(id,page-1) }.apply { isEnabled=page>0 },adminUi.button("Suivant") { showEventSessions(id,page+1) }.apply { isEnabled=page+1<pages })
@@ -638,6 +648,7 @@ class MainActivity : Activity() {
         if (files.isEmpty()) return
         val template = MontageSettings(this,activeEvent.id).load(guestMode, guestSettings.title, guestSettings.subtitle)
         val id = view.sessionId
+        val shareEventId=activeEvent.id
         PhotoStore.io.execute {
             val images = files.map { file ->
                 try { store.preview(file) } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
@@ -647,10 +658,13 @@ class MainActivity : Activity() {
                 catch (e: Exception) { onUi { append("Planche non enregistrée : ${e.message}") }; null }
                 catch (_: OutOfMemoryError) { onUi { append("Mémoire insuffisante pour la planche") }; null }
             } else null
+            val qr=if(montage!=null) runCatching {
+                syncSettings.shareUrl(syncSettings.get(),shareEventId,id)?.let { fr.photobooth.diagnostic.guest.GuestQr.bitmap(it) }
+            }.getOrNull() else null
             onUi {
                 if (montage != null) append("Planche enregistrée : $id.jpg (${montage.width} × ${montage.height})")
                 if (!adminMode && token == guestResultToken && guest.page == GuestScreen.Page.RESULT) {
-                    if (montage != null) guest.resultMontage(montage) else guest.resultPreviews(images)
+                    if (montage != null) { guest.resultMontage(montage); guest.resultShare(qr) } else guest.resultPreviews(images)
                 }
             }
         }
