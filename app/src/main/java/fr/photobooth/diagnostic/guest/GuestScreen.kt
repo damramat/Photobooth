@@ -76,9 +76,9 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
     private val qrPanel = LinearLayout(context).apply {
         orientation=LinearLayout.VERTICAL; gravity=Gravity.CENTER; visibility=GONE
         setPadding(dp(10),dp(10),dp(10),dp(10)); background=rounded(Color.rgb(250,248,241),12)
-        addView(label("Scannez vos photos",17f,dark,true),LinearLayout.LayoutParams(-1,-2))
+        addView(label("Scannez vos photos",16f,dark,true),LinearLayout.LayoutParams(-1,-2))
         addView(qrImage,LinearLayout.LayoutParams(-1,0,1f))
-        addView(label("Lien valable après la séance. Si l’envoi est en cours, réessayez plus tard.",13f,dark),LinearLayout.LayoutParams(-1,-2))
+        addView(label("Gardez le lien. Si l’envoi est en cours, revenez plus tard.",13f,dark),LinearLayout.LayoutParams(-1,-2))
     }
     private val deliveryRow = LinearLayout(context).apply { orientation=LinearLayout.HORIZONTAL; gravity=Gravity.CENTER }
     private var ready = false
@@ -135,7 +135,7 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         livePanel.addView(reviewText, LayoutParams(-2,-2,Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(26) })
         reviewText.background = rounded(Color.argb(215,20,27,26),16)
         livePanel.addView(stopButton, LayoutParams(-2,dp(52),Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16),0,dp(16),dp(16)) })
-        resultPanel.apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(24),dp(20),dp(24),dp(18)) }
+        resultPanel.apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(24),dp(12),dp(24),dp(12)) }
         resultTitle.background = rounded(Color.argb(200,20,27,26),12)
         resultMessage.background = rounded(Color.argb(180,20,27,26),12)
         resultNote.background = rounded(Color.argb(180,20,27,26),12)
@@ -143,9 +143,10 @@ internal class GuestScreen(context: Context, start: (GuestMode) -> Unit, stop: (
         resultPanel.addView(resultMessage, LinearLayout.LayoutParams(-2,-2))
         val resultContent = FrameLayout(context)
         resultContent.addView(resultImages, LayoutParams(-1,-1))
-        resultContent.addView(montage, LayoutParams(-2,-2,Gravity.CENTER).apply { setMargins(dp(24),dp(12),dp(24),dp(12)) })
-        deliveryRow.addView(resultContent,LinearLayout.LayoutParams(0,-1,1f))
-        deliveryRow.addView(qrPanel,LinearLayout.LayoutParams(0,-1,0.65f).apply { leftMargin=dp(12) })
+        resultContent.addView(montage, LayoutParams(-2,-2,Gravity.CENTER).apply { setMargins(dp(16),dp(8),dp(16),dp(8)) })
+        // Give the print priority. GONE QR panel leaves the full width to the montage.
+        deliveryRow.addView(resultContent,LinearLayout.LayoutParams(0,-1,3f))
+        deliveryRow.addView(qrPanel,LinearLayout.LayoutParams(0,-1,1f).apply { leftMargin=dp(12) })
         resultPanel.addView(deliveryRow, LinearLayout.LayoutParams(-1,0,1f).apply { topMargin = dp(8); bottomMargin = dp(8) })
         resultPanel.addView(resultNote, LinearLayout.LayoutParams(-2,-2))
         val buttons = LinearLayout(context).apply { gravity = Gravity.CENTER; orientation = LinearLayout.HORIZONTAL }
