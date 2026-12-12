@@ -424,7 +424,7 @@ class MainActivity : Activity() {
             .setPositiveButton("Abandonner") { _,_->action() }.show()
         else action()
     }
-    private fun formatSync(s:SyncWorker.State):String = "${s.message}\n${s.pending} en attente · ${s.sent} confirmées · ${s.incomplete} incomplètes ou sans planche (non envoyées)"
+    private fun formatSync(s:SyncWorker.State):String = "${s.message}\n${s.pending} en attente · ${s.sent} confirmées · ${s.incomplete} incomplètes ou sans planche (non envoyées) · ${s.removed} retirées du VPS"
     private fun showSyncSettings() {
         val saved=syncSettings.get()
         val eventId=activeEvent.id
@@ -462,6 +462,38 @@ class MainActivity : Activity() {
             syncWorker.test { message -> onUi { Toast.makeText(this,message,Toast.LENGTH_LONG).show() } }
         })
         adminUi.add(body,card,12)
+        val disk=adminUi.card("Stockage et galeries · ${activeEvent.name}","Les quotas concernent les fichiers distants, y compris les envois incomplets. Modifier la durée agit aussi sur les liens déjà publiés.")
+        fun gib(bytes:Long)=String.format(Locale.FRANCE,"%.2f Gio",bytes/1073741824.0)
+        val local=android.os.StatFs(filesDir.absolutePath)
+        adminUi.add(disk,adminUi.label("Tablette (partition interne) : ${gib(local.availableBytes)} disponibles / ${gib(local.totalBytes)}",14f,adminUi.muted))
+        val stats=adminUi.label("VPS : cliquez sur Actualiser",14f,adminUi.accent)
+        adminUi.add(disk,stats)
+        val days=EditText(this).apply { inputType=InputType.TYPE_CLASS_NUMBER; setSingleLine(true); hint="Durée (1–365 jours)"; isEnabled=false }
+        val quota=EditText(this).apply { inputType=InputType.TYPE_CLASS_NUMBER; setSingleLine(true); hint="Quota (1–20480 Mio)"; isEnabled=false }
+        adminUi.add(disk,adminUi.label("Disponibilité depuis publication (jours)",13f,adminUi.muted)); adminUi.add(disk,days)
+        adminUi.add(disk,adminUi.label("Quota de l’événement (Mio)",13f,adminUi.muted)); adminUi.add(disk,quota)
+        var busy=false
+        var loaded=false
+        fun remote(config:org.json.JSONObject?=null) {
+            if(busy) return
+            busy=true; stats.text="Consultation du VPS…"; days.isEnabled=false; quota.isEnabled=false
+            val token=adminRequest
+            syncWorker.admin(eventId,json=config) { reply,error -> onUi {
+                if(!adminMode || adminRequest!=token) return@onUi
+                busy=false
+                if(reply==null) { stats.text=error ?: "VPS inaccessible"; loaded=false; return@onUi }
+                loaded=true; days.isEnabled=true; quota.isEnabled=true
+                days.setText(reply.optInt("retentionDays").toString()); quota.setText(reply.optInt("quotaMib").toString())
+                stats.text="VPS : ${gib(reply.optLong("freeBytes"))} libres / ${gib(reply.optLong("totalBytes"))}\nRéserve : ${gib(reply.optLong("reserveBytes"))} · Photobooth : ${gib(reply.optLong("storedBytes"))} / ${gib(reply.optLong("maxBytes"))}\nÉvénement : ${gib(reply.optLong("eventBytes"))} · ${reply.optLong("eventFiles")} fichiers\n${reply.optLong("completed")} séances confirmées · ${reply.optLong("deleted")} retirées"
+            } }
+        }
+        adminUi.add(disk,adminUi.button("Actualiser le stockage VPS") { remote() })
+        adminUi.add(disk,adminUi.button("Appliquer durée et quota",true) {
+            if(!loaded || busy) return@button
+            val d=days.text.toString().toIntOrNull(); val q=quota.text.toString().toIntOrNull()
+            if(d==null || d !in 1..365 || q==null || q !in 1..20480) Toast.makeText(this,"Durée ou quota invalide",Toast.LENGTH_LONG).show()
+            else AlertDialog.Builder(this).setTitle("Modifier les règles de cet événement ?").setMessage("La durée s’applique aux liens existants non révoqués. Aucun fichier ne sera effacé.").setNegativeButton("Annuler",null).setPositiveButton("Appliquer") { _,_-> remote(org.json.JSONObject().put("retentionDays",d).put("quotaMib",q)) }.show()
+        }); adminUi.add(body,disk,12)
         val recovery=adminUi.card("Maintenance", "Si le serveur est restauré ou réinstallé, revérifiez les accusés de réception locaux.")
         adminUi.add(recovery,adminUi.button("Revérifier toutes les séances") {
             AlertDialog.Builder(this).setTitle("Réinitialiser les accusés locaux ?").setMessage("Les fichiers ne seront pas supprimés. Les séances autorisées seront vérifiées à nouveau sur le serveur.")
@@ -553,6 +585,28 @@ class MainActivity : Activity() {
                             (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(clip)
                             Toast.makeText(this,"Lien copié (privé)",Toast.LENGTH_SHORT).show()
                         }
+                    })
+                    if(montage!=null && record.photos.size==3) adminUi.add(card,adminUi.button("Gérer la galerie VPS") {
+                        fun command(action:String) {
+                            syncWorker.admin(record.eventId,record.id,action,org.json.JSONObject()) { reply,error -> onUi {
+                                if(!adminMode || adminRequest!=token) return@onUi
+                                Toast.makeText(this,if(reply!=null) "Opération confirmée par le VPS · originaux locaux conservés" else error ?: "Échec",Toast.LENGTH_LONG).show()
+                            } }
+                        }
+                        syncWorker.admin(record.eventId,record.id) { reply,error -> onUi {
+                            if(!adminMode || adminRequest!=token) return@onUi
+                            if(reply==null) { Toast.makeText(this,error ?: "VPS inaccessible",Toast.LENGTH_LONG).show(); return@onUi }
+                            val status=reply.optString("status")
+                            if(status=="missing") { Toast.makeText(this,"Séance non confirmée sur le VPS",Toast.LENGTH_LONG).show(); return@onUi }
+                            val label=when(status) { "ready"->"Disponible"; "revoked"->"Révoquée"; "expired"->"Expirée"; "deleted"->"Retirée"; else->"Non publiée" }
+                            val dialog=AlertDialog.Builder(this).setTitle("Galerie VPS · $label").setMessage("Les originaux et la planche de la tablette restent inchangés.").setNegativeButton("Fermer",null)
+                            if(status!="deleted" && status!="revoked") dialog.setNeutralButton("Révoquer le lien") { _,_->
+                                AlertDialog.Builder(this).setTitle("Révoquer définitivement ce lien ?").setMessage("Les fichiers restent sur le VPS, mais les invités ne pourront plus les télécharger.").setNegativeButton("Annuler",null).setPositiveButton("Révoquer") { _,_->command("revoke") }.show()
+                            }
+                            dialog.setPositiveButton(if(status=="deleted") "Vérifier la suppression" else "Supprimer du VPS") { _,_->
+                                AlertDialog.Builder(this).setTitle("Supprimer les quatre JPEG du VPS ?").setMessage("Le lien sera révoqué et aucun renvoi automatique ne sera autorisé. Les fichiers déjà téléchargés par les invités ne peuvent pas être retirés.").setNegativeButton("Annuler",null).setPositiveButton("Supprimer") { _,_->command("delete") }.show()
+                            }.show()
+                        } }
                     })
                     adminUi.add(list,card,8)
                 }

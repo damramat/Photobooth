@@ -6,6 +6,8 @@ import java.util.UUID
 internal class SyncSettings(context:Context) {
     private val prefs=context.applicationContext.getSharedPreferences("sync_v010",Context.MODE_PRIVATE)
     private val receipts=context.applicationContext.getSharedPreferences("sync_receipts_v011",Context.MODE_PRIVATE)
+    private val deleted=context.applicationContext.getSharedPreferences("sync_deleted_v0112",Context.MODE_PRIVATE)
+    private val revoked=context.applicationContext.getSharedPreferences("sync_revoked_v0112",Context.MODE_PRIVATE)
     companion object { private val lock=Any() }
     data class Config(val url:String,val key:String,val enabled:Boolean,val events:Set<String>,val device:String) {
         fun configured()=url.isNotBlank() && SyncProtocol.validKey(key)
@@ -36,8 +38,11 @@ internal class SyncSettings(context:Context) {
         ShareLink.token(secret,c.url,c.device,event,id)
     }
     fun shareUrl(c:Config,event:String,id:String):String? =
-        if(c.enabled && c.configured() && event in c.events) c.url+"/s#"+shareToken(c,event,id) else null
+        if(c.enabled && c.configured() && event in c.events && !removed(c,event,id) && !revoked.getBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),false)) c.url+"/s#"+shareToken(c,event,id) else null
     fun sent(c:Config,event:String,id:String)=receipts.getBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),false)
     fun mark(c:Config,event:String,id:String) { check(receipts.edit().putBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),true).commit()) { "Accusé de réception local non enregistré" } }
+    fun removed(c:Config,event:String,id:String)=deleted.getBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),false)
+    fun markRemoved(c:Config,event:String,id:String) { check(deleted.edit().putBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),true).commit()) }
+    fun markRevoked(c:Config,event:String,id:String) { check(revoked.edit().putBoolean(SyncProtocol.receiptKey(c.url,c.device,event,id),true).commit()) }
     fun clearReceipts() { check(receipts.edit().clear().commit()) }
 }
